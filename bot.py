@@ -1,24 +1,35 @@
 import asyncio
-import json
+import io
 import os
 import random
 import re
+from urllib.parse import urljoin
 
 import aiohttp
 import discord
 from aiohttp import web
 from discord.ext import commands
 
+BASE = "https://realbooru.com/"
 MAX_AMOUNT = 200
-MAX_PAGES = 5
-IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
-BLOCKED = ("loli", "shota", "child", "underage", "minor", "toddler",
-           "infant", "preteen", "teen", "kid", "cub")
+PAGE_SIZE = 21
+MAX_PAGES = 40
+CONCURRENCY = 8
+BLOCKED = {
+    "loli", "lolicon", "shota", "shotacon", "child", "children", "underage",
+    "underaged", "minor", "toddler", "infant", "preteen", "teen", "teens",
+    "kid", "kids", "cub", "jailbait", "pedo", "pedophile",
+}
+VIDEO_TAGS = {"webm", "mp4", "video", "video with sound"}
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,*/*",
 }
+THUMB_RE = re.compile(
+    r'<a id="p(\d+)"[^>]*><img src="[^"]*/thumbnails/[^"]*/[^"]*/thumbnail_(\w+)\.\w+" '
+    r'title="([^"]*)"'
+)
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -38,62 +49,97 @@ bot = RealbBot(command_prefix="L.", intents=intents)
 
 
 def is_blocked(text: str) -> bool:
-    words = set(text.lower().replace(",", " ").replace("_", " ").split())
-    return any(b in words for b in BLOCKED)
+    words = set(re.split(r"[\s,_/]+", text.lower()))
+    return bool(words & BLOCKED)
+
+
+async def resolve_image(session, sem, post_id: str, file_hash: str):
+    async with sem:
+        try:
+            async with session.get(BASE + "index.php",
+                                   params={"page": "post", "s": "view", "id": post_id}) as r:
+                html = await r.text()
+        except Exception as e:
+            print(f"realb: post {post_id} fetch error {e!r}")
+            return None
+    pattern = (r'((?:https?:)?/[^"\'\s<>]*?/' + re.escape(file_hash)
+               + r'\.(?:jpe?g|png|gif|webp))')
+    m = re.search(pattern, html, re.I)
+    if not m:
+        print(f"realb: post {post_id} no image url found")
+        return None
+    return urljoin(BASE, m.group(1))
 
 
 async def fetch_realbooru(tag: str, amount: int) -> list[str]:
     if is_blocked(tag):
         print(f"realb: tag blocked: {tag!r}")
         return []
-    query = f"{tag.strip()} -loli -shota -child -underage"
-    posts: dict[str, None] = {}
+    tag = tag.strip()
+    urls: dict[str, None] = {}
+    seen: set[str] = set()
+    stats = {"videos": 0, "blocked": 0, "noimg": 0}
+    sem = asyncio.Semaphore(CONCURRENCY)
 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
-        # Each list page holds ~42 posts, pid is an offset in posts.
-        for page in range(MAX_PAGES * 3):
-            if len(posts) >= amount * 2:
-                break
-            params = {"page": "post", "s": "list", "tags": query, "pid": page * 42}
-            async with session.get("https://realbooru.com/index.php", params=params) as r:
-                html = await r.text()
-                print(f"realb: page={page} status={r.status} len={len(html)} "
-                      f"head={html[:150]!r}")
-            ids = re.findall(r"index\.php\?page=post&(?:amp;)?s=view&(?:amp;)?id=(\d+)", html)
-            if not ids:
-                break
-            for i in ids:
-                posts[i] = None
-
-        urls: dict[str, None] = {}
-        for post_id in list(posts)[: amount * 2]:
+        for page in range(MAX_PAGES):
             if len(urls) >= amount:
                 break
-            async with session.get("https://realbooru.com/index.php",
-                                   params={"page": "post", "s": "view", "id": post_id}) as r:
+            params = {"page": "post", "s": "list", "tags": tag, "pid": page * PAGE_SIZE}
+            async with session.get(BASE + "index.php", params=params) as r:
                 html = await r.text()
-            tags_found = " ".join(re.findall(r'class="tag-type-[^"]*"[^>]*>.*?>([^<]+)</a>', html))
-            if is_blocked(tags_found):
-                continue
-            m = re.search(r'<meta property="og:image" content="([^"]+)"', html) \
-                or re.search(r'<img[^>]+id="image"[^>]+src="([^"]+)"', html)
-            if not m:
-                continue
-            url = m.group(1)
-            if not url.lower().endswith(IMAGE_EXTS):
-                continue
-            urls[url] = None
-            await asyncio.sleep(0.2)
+                print(f"realb: page={page} status={r.status} len={len(html)}")
+            thumbs = THUMB_RE.findall(html)
+            if not thumbs:
+                print(f"realb: no thumbs on page {page}, head={html[:150]!r}")
+                break
+
+            jobs = []
+            for post_id, file_hash, tags in thumbs:
+                if post_id in seen:
+                    continue
+                seen.add(post_id)
+                tag_list = {t.strip().lower() for t in tags.split(",")}
+                if is_blocked(tags):
+                    stats["blocked"] += 1
+                    continue
+                if tag_list & VIDEO_TAGS:
+                    stats["videos"] += 1
+                    continue
+                jobs.append(resolve_image(session, sem, post_id, file_hash))
+
+            for url in await asyncio.gather(*jobs):
+                if url:
+                    urls[url] = None
+                else:
+                    stats["noimg"] += 1
 
     out = list(urls)
     random.shuffle(out)
-    print(f"realb: returning {len(out)} urls from {len(posts)} posts")
+    print(f"realb: returning {min(len(out), amount)} urls, skipped {stats}")
     return out[:amount]
 
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user}")
+    print(f"Logged in as {bot.user}", flush=True)
+
+
+@bot.command(name="ping")
+async def ping(ctx):
+    await ctx.send("pong")
+
+
+@bot.command(name="rawhtml")
+@commands.is_owner()
+async def rawhtml(ctx, *, url: str):
+    if not url.startswith(BASE):
+        return await ctx.send("Only realbooru.com URLs.")
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
+        async with session.get(url) as r:
+            text = await r.text()
+    await ctx.send(f"Status {r.status}, {len(text)} chars",
+                   file=discord.File(io.BytesIO(text.encode()), "page.html"))
 
 
 @bot.command(name="realb")
@@ -106,7 +152,7 @@ async def realb(ctx: commands.Context, tag: str, amount: int = 1):
         try:
             urls = await fetch_realbooru(tag, amount)
         except Exception as e:
-            print(f"realb fetch error: {e!r}")
+            print(f"realb fetch error: {e!r}", flush=True)
             return await ctx.send("Couldn't reach Realbooru. Try again later.")
 
     if not urls:
