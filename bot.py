@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import random
+import re
 
 import aiohttp
 import discord
@@ -9,7 +10,6 @@ from aiohttp import web
 from discord.ext import commands
 
 MAX_AMOUNT = 200
-PAGE_SIZE = 100
 MAX_PAGES = 5
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
 BLOCKED = ("loli", "shota", "child", "underage", "minor", "toddler",
@@ -17,7 +17,7 @@ BLOCKED = ("loli", "shota", "child", "underage", "minor", "toddler",
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
+    "Accept": "text/html,application/xhtml+xml,*/*",
 }
 
 intents = discord.Intents.default()
@@ -38,7 +38,7 @@ bot = RealbBot(command_prefix="L.", intents=intents)
 
 
 def is_blocked(text: str) -> bool:
-    words = set(text.lower().replace(",", " ").split())
+    words = set(text.lower().replace(",", " ").replace("_", " ").split())
     return any(b in words for b in BLOCKED)
 
 
@@ -47,41 +47,47 @@ async def fetch_realbooru(tag: str, amount: int) -> list[str]:
         print(f"realb: tag blocked: {tag!r}")
         return []
     query = f"{tag.strip()} -loli -shota -child -underage"
-    urls: dict[str, None] = {}
+    posts: dict[str, None] = {}
 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
-        for pid in range(MAX_PAGES):
+        # Each list page holds ~42 posts, pid is an offset in posts.
+        for page in range(MAX_PAGES * 3):
+            if len(posts) >= amount * 2:
+                break
+            params = {"page": "post", "s": "list", "tags": query, "pid": page * 42}
+            async with session.get("https://realbooru.com/index.php", params=params) as r:
+                html = await r.text()
+                print(f"realb: page={page} status={r.status} len={len(html)} "
+                      f"head={html[:150]!r}")
+            ids = re.findall(r"index\.php\?page=post&(?:amp;)?s=view&(?:amp;)?id=(\d+)", html)
+            if not ids:
+                break
+            for i in ids:
+                posts[i] = None
+
+        urls: dict[str, None] = {}
+        for post_id in list(posts)[: amount * 2]:
             if len(urls) >= amount:
                 break
-            params = {
-                "page": "dapi", "s": "post", "q": "index", "json": 1,
-                "limit": PAGE_SIZE, "pid": pid, "tags": query,
-            }
-            async with session.get("https://realbooru.com/index.php", params=params) as r:
-                text = await r.text()
-                print(f"realb: pid={pid} status={r.status} "
-                      f"type={r.headers.get('Content-Type')} len={len(text)} "
-                      f"head={text[:200]!r}")
-            if not text.strip():
-                break
-            try:
-                data = json.loads(text)
-            except json.JSONDecodeError:
-                break
-            posts = data if isinstance(data, list) else data.get("post", [])
-            if not posts:
-                break
-            for p in posts:
-                image = p.get("image", "")
-                if not image.lower().endswith(IMAGE_EXTS):
-                    continue
-                if is_blocked(p.get("tags", "")):
-                    continue
-                urls[f"https://realbooru.com/images/{p['directory']}/{image}"] = None
+            async with session.get("https://realbooru.com/index.php",
+                                   params={"page": "post", "s": "view", "id": post_id}) as r:
+                html = await r.text()
+            tags_found = " ".join(re.findall(r'class="tag-type-[^"]*"[^>]*>.*?>([^<]+)</a>', html))
+            if is_blocked(tags_found):
+                continue
+            m = re.search(r'<meta property="og:image" content="([^"]+)"', html) \
+                or re.search(r'<img[^>]+id="image"[^>]+src="([^"]+)"', html)
+            if not m:
+                continue
+            url = m.group(1)
+            if not url.lower().endswith(IMAGE_EXTS):
+                continue
+            urls[url] = None
+            await asyncio.sleep(0.2)
 
     out = list(urls)
     random.shuffle(out)
-    print(f"realb: returning {len(out[:amount])} urls")
+    print(f"realb: returning {len(out)} urls from {len(posts)} posts")
     return out[:amount]
 
 
