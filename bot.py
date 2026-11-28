@@ -14,6 +14,11 @@ MAX_PAGES = 5
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
 BLOCKED = ("loli", "shota", "child", "underage", "minor", "toddler",
            "infant", "preteen", "teen", "kid", "cub")
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+}
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -33,18 +38,18 @@ bot = RealbBot(command_prefix="L.", intents=intents)
 
 
 def is_blocked(text: str) -> bool:
-    text = text.lower()
-    return any(b in text for b in BLOCKED)
+    words = set(text.lower().replace(",", " ").split())
+    return any(b in words for b in BLOCKED)
 
 
 async def fetch_realbooru(tag: str, amount: int) -> list[str]:
     if is_blocked(tag):
+        print(f"realb: tag blocked: {tag!r}")
         return []
     query = f"{tag.strip()} -loli -shota -child -underage"
     urls: dict[str, None] = {}
-    headers = {"User-Agent": "Mozilla/5.0"}
 
-    async with aiohttp.ClientSession(headers=headers) as session:
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
         for pid in range(MAX_PAGES):
             if len(urls) >= amount:
                 break
@@ -54,6 +59,9 @@ async def fetch_realbooru(tag: str, amount: int) -> list[str]:
             }
             async with session.get("https://realbooru.com/index.php", params=params) as r:
                 text = await r.text()
+                print(f"realb: pid={pid} status={r.status} "
+                      f"type={r.headers.get('Content-Type')} len={len(text)} "
+                      f"head={text[:200]!r}")
             if not text.strip():
                 break
             try:
@@ -73,6 +81,7 @@ async def fetch_realbooru(tag: str, amount: int) -> list[str]:
 
     out = list(urls)
     random.shuffle(out)
+    print(f"realb: returning {len(out[:amount])} urls")
     return out[:amount]
 
 
