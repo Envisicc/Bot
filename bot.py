@@ -13,8 +13,9 @@ from discord.ext import commands
 BASE = "https://realbooru.com/"
 MAX_AMOUNT = 200
 PAGE_SIZE = 21
-MAX_PAGES = 40
-CONCURRENCY = 8
+MAX_PAGES = 60
+CONCURRENCY = 4
+RETRIES = 3
 EMBED_COLOR = 0x9B59B6
 BLOCKED = {
     "loli", "lolicon", "shota", "shotacon", "child", "children", "underage",
@@ -58,15 +59,25 @@ def post_url(post_id: str) -> str:
     return f"{BASE}index.php?page=post&s=view&id={post_id}"
 
 
+async def get_html(session, params: dict):
+    for attempt in range(RETRIES):
+        try:
+            async with session.get(BASE + "index.php", params=params) as r:
+                html = await r.text()
+                if r.status == 200:
+                    return html
+                print(f"realb: {params} status={r.status} attempt={attempt + 1}", flush=True)
+        except Exception as e:
+            print(f"realb: {params} error {e!r} attempt={attempt + 1}", flush=True)
+        await asyncio.sleep(1.5 * (attempt + 1))
+    return None
+
+
 async def resolve_image(session, sem, post_id: str, file_hash: str):
     async with sem:
-        try:
-            async with session.get(BASE + "index.php",
-                                   params={"page": "post", "s": "view", "id": post_id}) as r:
-                html = await r.text()
-        except Exception as e:
-            print(f"realb: post {post_id} fetch error {e!r}", flush=True)
-            return None
+        html = await get_html(session, {"page": "post", "s": "view", "id": post_id})
+    if html is None:
+        return None
     pattern = (r'((?:https?:)?/[^"\'\s<>]*?/' + re.escape(file_hash)
                + r'\.(?:jpe?g|png|gif|webp))')
     m = re.search(pattern, html, re.I)
@@ -76,34 +87,39 @@ async def resolve_image(session, sem, post_id: str, file_hash: str):
     return urljoin(BASE, m.group(1)), post_id
 
 
-async def fetch_realbooru(tag: str, amount: int) -> list[tuple[str, str]]:
+async def fetch_realbooru(tag: str, amount: int):
+    stats = {"scanned": 0, "videos": 0, "blocked": 0, "failed": 0,
+             "pages": 0, "stop": "reached amount"}
     if is_blocked(tag):
-        print(f"realb: tag blocked: {tag!r}", flush=True)
-        return []
+        stats["stop"] = "tag blocked"
+        return [], stats
     tag = tag.strip()
     found: dict[str, str] = {}
     seen: set[str] = set()
-    stats = {"videos": 0, "blocked": 0, "noimg": 0}
     sem = asyncio.Semaphore(CONCURRENCY)
 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
         for page in range(MAX_PAGES):
             if len(found) >= amount:
                 break
-            params = {"page": "post", "s": "list", "tags": tag, "pid": page * PAGE_SIZE}
-            async with session.get(BASE + "index.php", params=params) as r:
-                html = await r.text()
-                print(f"realb: page={page} status={r.status} len={len(html)}", flush=True)
-            thumbs = THUMB_RE.findall(html)
-            if not thumbs:
-                print(f"realb: no thumbs on page {page}, head={html[:150]!r}", flush=True)
+            html = await get_html(session, {"page": "post", "s": "list", "tags": tag,
+                                            "pid": page * PAGE_SIZE})
+            if html is None:
+                stats["stop"] = f"Realbooru stopped answering at page {page + 1}"
                 break
+            thumbs = THUMB_RE.findall(html)
+            print(f"realb: page={page} thumbs={len(thumbs)} found={len(found)}", flush=True)
+            if not thumbs:
+                stats["stop"] = "ran out of posts for that tag"
+                break
+            stats["pages"] += 1
 
             jobs = []
             for post_id, file_hash, tags in thumbs:
                 if post_id in seen:
                     continue
                 seen.add(post_id)
+                stats["scanned"] += 1
                 tag_list = {t.strip().lower() for t in tags.split(",")}
                 if is_blocked(tags):
                     stats["blocked"] += 1
@@ -117,26 +133,30 @@ async def fetch_realbooru(tag: str, amount: int) -> list[tuple[str, str]]:
                 if res:
                     found[res[0]] = res[1]
                 else:
-                    stats["noimg"] += 1
+                    stats["failed"] += 1
+            await asyncio.sleep(0.3)
+        else:
+            stats["stop"] = f"hit the {MAX_PAGES}-page scan limit"
 
     out = list(found.items())
     random.shuffle(out)
-    print(f"realb: returning {min(len(out), amount)} posts, skipped {stats}", flush=True)
-    return out[:amount]
+    print(f"realb: returning {min(len(out), amount)} posts, stats={stats}", flush=True)
+    return out[:amount], stats
 
 
 async def download_image(session, url: str, post_id: str):
-    try:
-        async with session.get(url, headers={"Referer": BASE}) as r:
-            if r.status != 200:
+    for attempt in range(RETRIES):
+        try:
+            async with session.get(url, headers={"Referer": BASE}) as r:
+                if r.status == 200:
+                    data = await r.read()
+                    name = url.rsplit("/", 1)[-1].split("?")[0]
+                    return name, data, post_id
                 print(f"realb: download {url} status={r.status}", flush=True)
-                return None
-            data = await r.read()
-    except Exception as e:
-        print(f"realb: download {url} error {e!r}", flush=True)
-        return None
-    name = url.rsplit("/", 1)[-1].split("?")[0]
-    return name, data, post_id
+        except Exception as e:
+            print(f"realb: download {url} error {e!r}", flush=True)
+        await asyncio.sleep(1.5 * (attempt + 1))
+    return None
 
 
 async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: str) -> int:
@@ -203,17 +223,23 @@ async def realb(ctx: commands.Context, tag: str, amount: int = 1):
     amount = max(1, min(amount, MAX_AMOUNT))
     async with ctx.typing():
         try:
-            posts = await fetch_realbooru(tag, amount)
+            posts, stats = await fetch_realbooru(tag, amount)
             if not posts:
-                return await ctx.send("No results.")
-            print(f"realb: first url {posts[0][0]}", flush=True)
+                return await ctx.send(f"No results ({stats['stop']}).")
             sent = await send_images(ctx, posts, tag)
         except Exception as e:
             print(f"realb error: {e!r}", flush=True)
             return await ctx.send("Couldn't reach Realbooru. Try again later.")
 
     if not sent:
-        await ctx.send("Found posts but couldn't download the images.")
+        return await ctx.send("Found posts but couldn't download the images.")
+    if sent < amount:
+        await ctx.send(
+            f"Sent {sent} of {amount}. Stopped because: {stats['stop']}. "
+            f"Scanned {stats['scanned']} posts over {stats['pages']} pages "
+            f"(videos skipped: {stats['videos']}, blocked: {stats['blocked']}, "
+            f"failed: {stats['failed']})."
+        )
 
 
 @realb.error
