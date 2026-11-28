@@ -60,20 +60,20 @@ async def resolve_image(session, sem, post_id: str, file_hash: str):
                                    params={"page": "post", "s": "view", "id": post_id}) as r:
                 html = await r.text()
         except Exception as e:
-            print(f"realb: post {post_id} fetch error {e!r}")
+            print(f"realb: post {post_id} fetch error {e!r}", flush=True)
             return None
     pattern = (r'((?:https?:)?/[^"\'\s<>]*?/' + re.escape(file_hash)
                + r'\.(?:jpe?g|png|gif|webp))')
     m = re.search(pattern, html, re.I)
     if not m:
-        print(f"realb: post {post_id} no image url found")
+        print(f"realb: post {post_id} no image url found", flush=True)
         return None
     return urljoin(BASE, m.group(1))
 
 
 async def fetch_realbooru(tag: str, amount: int) -> list[str]:
     if is_blocked(tag):
-        print(f"realb: tag blocked: {tag!r}")
+        print(f"realb: tag blocked: {tag!r}", flush=True)
         return []
     tag = tag.strip()
     urls: dict[str, None] = {}
@@ -88,10 +88,10 @@ async def fetch_realbooru(tag: str, amount: int) -> list[str]:
             params = {"page": "post", "s": "list", "tags": tag, "pid": page * PAGE_SIZE}
             async with session.get(BASE + "index.php", params=params) as r:
                 html = await r.text()
-                print(f"realb: page={page} status={r.status} len={len(html)}")
+                print(f"realb: page={page} status={r.status} len={len(html)}", flush=True)
             thumbs = THUMB_RE.findall(html)
             if not thumbs:
-                print(f"realb: no thumbs on page {page}, head={html[:150]!r}")
+                print(f"realb: no thumbs on page {page}, head={html[:150]!r}", flush=True)
                 break
 
             jobs = []
@@ -116,8 +116,45 @@ async def fetch_realbooru(tag: str, amount: int) -> list[str]:
 
     out = list(urls)
     random.shuffle(out)
-    print(f"realb: returning {min(len(out), amount)} urls, skipped {stats}")
+    print(f"realb: returning {min(len(out), amount)} urls, skipped {stats}", flush=True)
     return out[:amount]
+
+
+async def download_image(session, url: str):
+    try:
+        async with session.get(url, headers={"Referer": BASE}) as r:
+            if r.status != 200:
+                print(f"realb: download {url} status={r.status}", flush=True)
+                return None
+            data = await r.read()
+    except Exception as e:
+        print(f"realb: download {url} error {e!r}", flush=True)
+        return None
+    return url.rsplit("/", 1)[-1].split("?")[0], data
+
+
+async def send_images(ctx: commands.Context, urls: list[str]) -> int:
+    sem = asyncio.Semaphore(CONCURRENCY)
+
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
+        async def job(u):
+            async with sem:
+                return await download_image(session, u)
+        results = [x for x in await asyncio.gather(*(job(u) for u in urls)) if x]
+
+    batch, size = [], 0
+    for name, data in results:
+        if len(data) > 8_000_000:
+            continue
+        if batch and (len(batch) >= 10 or size + len(data) > 9_000_000):
+            await ctx.send(files=batch)
+            await asyncio.sleep(1.5)
+            batch, size = [], 0
+        batch.append(discord.File(io.BytesIO(data), filename=name))
+        size += len(data)
+    if batch:
+        await ctx.send(files=batch)
+    return len(results)
 
 
 @bot.event
@@ -151,17 +188,16 @@ async def realb(ctx: commands.Context, tag: str, amount: int = 1):
     async with ctx.typing():
         try:
             urls = await fetch_realbooru(tag, amount)
+            if not urls:
+                return await ctx.send("No results.")
+            print(f"realb: first url {urls[0]}", flush=True)
+            sent = await send_images(ctx, urls)
         except Exception as e:
-            print(f"realb fetch error: {e!r}", flush=True)
+            print(f"realb error: {e!r}", flush=True)
             return await ctx.send("Couldn't reach Realbooru. Try again later.")
 
-    if not urls:
-        return await ctx.send("No results.")
-
-    for i in range(0, len(urls), 10):
-        embeds = [discord.Embed().set_image(url=u) for u in urls[i:i + 10]]
-        await ctx.send(embeds=embeds)
-        await asyncio.sleep(1.5)
+    if not sent:
+        await ctx.send("Found posts but couldn't download the images.")
 
 
 @realb.error
