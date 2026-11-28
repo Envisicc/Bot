@@ -15,6 +15,7 @@ MAX_AMOUNT = 200
 PAGE_SIZE = 21
 MAX_PAGES = 40
 CONCURRENCY = 8
+EMBED_COLOR = 0x9B59B6
 BLOCKED = {
     "loli", "lolicon", "shota", "shotacon", "child", "children", "underage",
     "underaged", "minor", "toddler", "infant", "preteen", "teen", "teens",
@@ -53,6 +54,10 @@ def is_blocked(text: str) -> bool:
     return bool(words & BLOCKED)
 
 
+def post_url(post_id: str) -> str:
+    return f"{BASE}index.php?page=post&s=view&id={post_id}"
+
+
 async def resolve_image(session, sem, post_id: str, file_hash: str):
     async with sem:
         try:
@@ -68,22 +73,22 @@ async def resolve_image(session, sem, post_id: str, file_hash: str):
     if not m:
         print(f"realb: post {post_id} no image url found", flush=True)
         return None
-    return urljoin(BASE, m.group(1))
+    return urljoin(BASE, m.group(1)), post_id
 
 
-async def fetch_realbooru(tag: str, amount: int) -> list[str]:
+async def fetch_realbooru(tag: str, amount: int) -> list[tuple[str, str]]:
     if is_blocked(tag):
         print(f"realb: tag blocked: {tag!r}", flush=True)
         return []
     tag = tag.strip()
-    urls: dict[str, None] = {}
+    found: dict[str, str] = {}
     seen: set[str] = set()
     stats = {"videos": 0, "blocked": 0, "noimg": 0}
     sem = asyncio.Semaphore(CONCURRENCY)
 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
         for page in range(MAX_PAGES):
-            if len(urls) >= amount:
+            if len(found) >= amount:
                 break
             params = {"page": "post", "s": "list", "tags": tag, "pid": page * PAGE_SIZE}
             async with session.get(BASE + "index.php", params=params) as r:
@@ -108,19 +113,19 @@ async def fetch_realbooru(tag: str, amount: int) -> list[str]:
                     continue
                 jobs.append(resolve_image(session, sem, post_id, file_hash))
 
-            for url in await asyncio.gather(*jobs):
-                if url:
-                    urls[url] = None
+            for res in await asyncio.gather(*jobs):
+                if res:
+                    found[res[0]] = res[1]
                 else:
                     stats["noimg"] += 1
 
-    out = list(urls)
+    out = list(found.items())
     random.shuffle(out)
-    print(f"realb: returning {min(len(out), amount)} urls, skipped {stats}", flush=True)
+    print(f"realb: returning {min(len(out), amount)} posts, skipped {stats}", flush=True)
     return out[:amount]
 
 
-async def download_image(session, url: str):
+async def download_image(session, url: str, post_id: str):
     try:
         async with session.get(url, headers={"Referer": BASE}) as r:
             if r.status != 200:
@@ -130,31 +135,42 @@ async def download_image(session, url: str):
     except Exception as e:
         print(f"realb: download {url} error {e!r}", flush=True)
         return None
-    return url.rsplit("/", 1)[-1].split("?")[0], data
+    name = url.rsplit("/", 1)[-1].split("?")[0]
+    return name, data, post_id
 
 
-async def send_images(ctx: commands.Context, urls: list[str]) -> int:
+async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: str) -> int:
     sem = asyncio.Semaphore(CONCURRENCY)
 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
-        async def job(u):
+        async def job(url, post_id):
             async with sem:
-                return await download_image(session, u)
-        results = [x for x in await asyncio.gather(*(job(u) for u in urls)) if x]
+                return await download_image(session, url, post_id)
+        results = [x for x in await asyncio.gather(*(job(u, p) for u, p in posts)) if x]
 
-    batch, size = [], 0
-    for name, data in results:
+    total = len(results)
+    files, embeds, size = [], [], 0
+
+    async def flush():
+        nonlocal files, embeds, size
+        if files:
+            await ctx.send(embeds=embeds, files=files)
+            await asyncio.sleep(1.5)
+        files, embeds, size = [], [], 0
+
+    for idx, (name, data, post_id) in enumerate(results, start=1):
         if len(data) > 8_000_000:
             continue
-        if batch and (len(batch) >= 10 or size + len(data) > 9_000_000):
-            await ctx.send(files=batch)
-            await asyncio.sleep(1.5)
-            batch, size = [], 0
-        batch.append(discord.File(io.BytesIO(data), filename=name))
+        if files and (len(files) >= 10 or size + len(data) > 9_000_000):
+            await flush()
+        files.append(discord.File(io.BytesIO(data), filename=name))
+        embed = discord.Embed(title=f"Post #{post_id}", url=post_url(post_id), color=EMBED_COLOR)
+        embed.set_image(url=f"attachment://{name}")
+        embed.set_footer(text=f"{tag} • {idx}/{total}")
+        embeds.append(embed)
         size += len(data)
-    if batch:
-        await ctx.send(files=batch)
-    return len(results)
+    await flush()
+    return total
 
 
 @bot.event
@@ -187,11 +203,11 @@ async def realb(ctx: commands.Context, tag: str, amount: int = 1):
     amount = max(1, min(amount, MAX_AMOUNT))
     async with ctx.typing():
         try:
-            urls = await fetch_realbooru(tag, amount)
-            if not urls:
+            posts = await fetch_realbooru(tag, amount)
+            if not posts:
                 return await ctx.send("No results.")
-            print(f"realb: first url {urls[0]}", flush=True)
-            sent = await send_images(ctx, urls)
+            print(f"realb: first url {posts[0][0]}", flush=True)
+            sent = await send_images(ctx, posts, tag)
         except Exception as e:
             print(f"realb error: {e!r}", flush=True)
             return await ctx.send("Couldn't reach Realbooru. Try again later.")
