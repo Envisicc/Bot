@@ -40,6 +40,12 @@ THUMB_RE = re.compile(
 
 RULE34_BASE = "https://rule34.xxx/"
 RULE34_API = "https://api.rule34.xxx/index.php"
+# Rule34 now requires an API key + user ID on every request (get them from
+# rule34.xxx -> My Account -> Options -> API Access Credentials). Without
+# these it returns HTTP 200 with the literal text "Missing authentication"
+# instead of JSON, which is why this must be sent on every call below.
+RULE34_API_KEY = os.environ.get("RULE34_API_KEY", "")
+RULE34_USER_ID = os.environ.get("RULE34_USER_ID", "")
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -186,6 +192,9 @@ async def fetch_rule34(tag: str, want: int, kind: str):
     if is_blocked(tag):
         stats["stop"] = "tag blocked"
         return [], stats
+    if not RULE34_API_KEY or not RULE34_USER_ID:
+        stats["stop"] = "RULE34_API_KEY / RULE34_USER_ID not set in environment"
+        return [], stats
     tag = tag.strip()
     found: dict[str, str] = {}
     seen: set[str] = set()
@@ -198,6 +207,7 @@ async def fetch_rule34(tag: str, want: int, kind: str):
             params = {
                 "page": "dapi", "s": "post", "q": "index", "json": 1,
                 "limit": api_page_size, "pid": page, "tags": tag,
+                "api_key": RULE34_API_KEY, "user_id": RULE34_USER_ID,
             }
             text = await get_html(session, RULE34_API, params)
             if text is None:
