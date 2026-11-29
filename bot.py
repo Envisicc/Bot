@@ -209,7 +209,17 @@ async def fetch_rule34(tag: str, want: int, kind: str):
                 stats["stop"] = "Rule34 returned something unexpected"
                 print(f"rule34: bad json page={page} head={text[:150]!r}", flush=True)
                 break
-            posts = data if isinstance(data, list) else (data.get("post") or [])
+            if isinstance(data, list):
+                posts = data
+            elif isinstance(data, dict):
+                posts = data.get("post") or []
+            else:
+                # The API sometimes answers with a bare JSON string (an error
+                # or status message) instead of a list/object, e.g. for a
+                # malformed or unsupported tag query.
+                stats["stop"] = f"Rule34 said: {data}"
+                print(f"rule34: non-list/dict response page={page} data={data!r}", flush=True)
+                break
             print(f"rule34: page={page} posts={len(posts)} found={len(found)}", flush=True)
             if not posts:
                 stats["stop"] = "ran out of posts for that tag"
@@ -339,9 +349,6 @@ async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
 
 async def run_image_command(ctx: commands.Context, tag: str, amount: int,
                             fetch_fn, post_url_fn, referer: str, label: str):
-    if not nsfw_only(ctx):
-        return await ctx.send("This command only works in NSFW channels.")
-
     amount = max(1, min(amount, MAX_AMOUNT))
     async with ctx.typing():
         try:
@@ -367,9 +374,6 @@ async def run_image_command(ctx: commands.Context, tag: str, amount: int,
 
 async def run_video_command(ctx: commands.Context, tag: str, amount: int,
                             fetch_fn, post_url_fn, referer: str, label: str):
-    if not nsfw_only(ctx):
-        return await ctx.send("This command only works in NSFW channels.")
-
     amount = max(1, min(amount, MAX_VIDEOS))
     async with ctx.typing():
         try:
