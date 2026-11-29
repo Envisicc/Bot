@@ -1,5 +1,4 @@
 import asyncio
-import html as htmllib
 import io
 import os
 import random
@@ -11,7 +10,6 @@ import discord
 from aiohttp import web
 from discord.ext import commands
 
-BASE = "https://realbooru.com/"
 MAX_AMOUNT = 200
 MAX_VIDEOS = 50
 PAGE_SIZE = 21
@@ -26,17 +24,21 @@ BLOCKED = {
     "kid", "kids", "cub", "jailbait", "pedo", "pedophile",
 }
 VIDEO_TAGS = {"webm", "mp4", "video", "video with sound"}
+VIDEO_EXTS = (".webm", ".mp4", ".mov", ".m4v")
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,*/*",
 }
+
+REALBOORU_BASE = "https://realbooru.com/"
 THUMB_RE = re.compile(
     r'<a id="p(\d+)"[^>]*><img src="[^"]*/thumbnails/[^"]*/[^"]*/thumbnail_(\w+)\.\w+" '
     r'title="([^"]*)"'
 )
-IMAGE_EXTS = r"(?:jpe?g|png|gif|webp)"
-VIDEO_EXTS = r"(?:mp4|webm|mov|m4v)"
+
+RULE34_BASE = "https://rule34.xxx/"
+RULE34_API = "https://api.rule34.xxx/index.php"
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -60,46 +62,54 @@ def is_blocked(text: str) -> bool:
     return bool(words & BLOCKED)
 
 
-def post_url(post_id: str) -> str:
-    return f"{BASE}index.php?page=post&s=view&id={post_id}"
-
-
 def file_limit(ctx: commands.Context) -> int:
     limit = ctx.guild.filesize_limit if ctx.guild else DEFAULT_FILE_LIMIT
     return max(limit - 200_000, 1_000_000)
 
 
-async def get_html(session, params: dict):
+def nsfw_only(ctx: commands.Context) -> bool:
+    return isinstance(ctx.channel, discord.TextChannel) and ctx.channel.is_nsfw()
+
+
+async def get_html(session, url: str, params: dict):
     for attempt in range(RETRIES):
         try:
-            async with session.get(BASE + "index.php", params=params) as r:
+            async with session.get(url, params=params) as r:
                 text = await r.text()
                 if r.status == 200:
                     return text
-                print(f"realb: {params} status={r.status} attempt={attempt + 1}", flush=True)
+                print(f"realb: {url} {params} status={r.status} attempt={attempt + 1}", flush=True)
         except Exception as e:
-            print(f"realb: {params} error {e!r} attempt={attempt + 1}", flush=True)
+            print(f"realb: {url} {params} error {e!r} attempt={attempt + 1}", flush=True)
         await asyncio.sleep(1.5 * (attempt + 1))
     return None
 
 
-async def resolve_media(session, sem, post_id: str, file_hash: str, kind: str):
+# ---------------- Realbooru (scraper, since its DAPI is disabled) ----------------
+
+def realbooru_post_url(post_id: str) -> str:
+    return f"{REALBOORU_BASE}index.php?page=post&s=view&id={post_id}"
+
+
+async def resolve_realbooru_media(session, sem, post_id: str, file_hash: str, kind: str):
     async with sem:
-        page = await get_html(session, {"page": "post", "s": "view", "id": post_id})
+        page = await get_html(session, REALBOORU_BASE + "index.php",
+                              {"page": "post", "s": "view", "id": post_id})
     if page is None:
         return None
-    exts = VIDEO_EXTS if kind == "video" else IMAGE_EXTS
+    exts = r"(?:mp4|webm|mov|m4v)" if kind == "video" else r"(?:jpe?g|png|gif|webp)"
     m = re.search(r'((?:https?:)?/[^"\'\s<>]*?/' + re.escape(file_hash) + r"\." + exts + ")",
                   page, re.I)
     url = m.group(1) if m else None
     if not url and kind == "video":
-        m = (re.search(r'<source[^>]+src="([^"]+\.' + VIDEO_EXTS + r'[^"]*)"', page, re.I)
-             or re.search(r'<video[^>]+src="([^"]+)"', page, re.I))
-        url = m.group(1) if m else None
+        mm = (re.search(r'<source[^>]+src="([^"]+\.(?:mp4|webm|mov|m4v)[^"]*)"', page, re.I)
+              or re.search(r'<video[^>]+src="([^"]+)"', page, re.I))
+        url = mm.group(1) if mm else None
     if not url:
         print(f"realb: post {post_id} no {kind} url found", flush=True)
         return None
-    return urljoin(BASE, htmllib.unescape(url)), post_id
+    import html as htmllib
+    return urljoin(REALBOORU_BASE, htmllib.unescape(url)), post_id
 
 
 async def fetch_realbooru(tag: str, want: int, kind: str):
@@ -117,8 +127,9 @@ async def fetch_realbooru(tag: str, want: int, kind: str):
         for page in range(MAX_PAGES):
             if len(found) >= want:
                 break
-            listing = await get_html(session, {"page": "post", "s": "list", "tags": tag,
-                                               "pid": page * PAGE_SIZE})
+            listing = await get_html(session, REALBOORU_BASE + "index.php",
+                                     {"page": "post", "s": "list", "tags": tag,
+                                      "pid": page * PAGE_SIZE})
             if listing is None:
                 stats["stop"] = f"Realbooru stopped answering at page {page + 1}"
                 break
@@ -143,7 +154,7 @@ async def fetch_realbooru(tag: str, want: int, kind: str):
                 if is_video != (kind == "video"):
                     stats["skipped_type"] += 1
                     continue
-                jobs.append(resolve_media(session, sem, post_id, file_hash, kind))
+                jobs.append(resolve_realbooru_media(session, sem, post_id, file_hash, kind))
 
             for res in await asyncio.gather(*jobs):
                 if res:
@@ -160,12 +171,89 @@ async def fetch_realbooru(tag: str, want: int, kind: str):
     return out[:want], stats
 
 
-async def download_file(session, url: str, limit: int):
+# ---------------- Rule34.xxx (live Gelbooru-style DAPI) ----------------
+
+def rule34_post_url(post_id: str) -> str:
+    return f"{RULE34_BASE}index.php?page=post&s=view&id={post_id}"
+
+
+async def fetch_rule34(tag: str, want: int, kind: str):
+    import json as jsonlib
+
+    stats = {"scanned": 0, "skipped_type": 0, "blocked": 0, "failed": 0,
+             "pages": 0, "stop": "reached amount"}
+    if is_blocked(tag):
+        stats["stop"] = "tag blocked"
+        return [], stats
+    tag = tag.strip()
+    found: dict[str, str] = {}
+    seen: set[str] = set()
+    api_page_size = 100
+
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
+        for page in range(MAX_PAGES):
+            if len(found) >= want:
+                break
+            params = {
+                "page": "dapi", "s": "post", "q": "index", "json": 1,
+                "limit": api_page_size, "pid": page, "tags": tag,
+            }
+            text = await get_html(session, RULE34_API, params)
+            if text is None:
+                stats["stop"] = f"Rule34 stopped answering at page {page + 1}"
+                break
+            try:
+                data = jsonlib.loads(text) if text.strip() else []
+            except jsonlib.JSONDecodeError:
+                stats["stop"] = "Rule34 returned something unexpected"
+                print(f"rule34: bad json page={page} head={text[:150]!r}", flush=True)
+                break
+            posts = data if isinstance(data, list) else (data.get("post") or [])
+            print(f"rule34: page={page} posts={len(posts)} found={len(found)}", flush=True)
+            if not posts:
+                stats["stop"] = "ran out of posts for that tag"
+                break
+            stats["pages"] += 1
+
+            for p in posts:
+                post_id = str(p.get("id", ""))
+                if not post_id or post_id in seen:
+                    continue
+                seen.add(post_id)
+                stats["scanned"] += 1
+                tags_str = p.get("tags", "") or ""
+                if is_blocked(tags_str):
+                    stats["blocked"] += 1
+                    continue
+                url = p.get("file_url") or ""
+                if not url:
+                    stats["failed"] += 1
+                    continue
+                is_video = url.lower().endswith(VIDEO_EXTS)
+                if is_video != (kind == "video"):
+                    stats["skipped_type"] += 1
+                    continue
+                found[url] = post_id
+                if len(found) >= want:
+                    break
+            await asyncio.sleep(0.2)
+        else:
+            stats["stop"] = f"hit the {MAX_PAGES}-page scan limit"
+
+    out = list(found.items())
+    random.shuffle(out)
+    print(f"rule34: {kind} candidates={len(out)} stats={stats}", flush=True)
+    return out[:want], stats
+
+
+# ---------------- shared download / send pipeline ----------------
+
+async def download_file(session, url: str, limit: int, referer: str):
     for attempt in range(RETRIES):
         try:
-            async with session.get(url, headers={"Referer": BASE}) as r:
+            async with session.get(url, headers={"Referer": referer}) as r:
                 if r.status != 200:
-                    print(f"realb: download {url} status={r.status}", flush=True)
+                    print(f"download {url} status={r.status}", flush=True)
                 else:
                     length = int(r.headers.get("Content-Length") or 0)
                     if length > limit:
@@ -175,19 +263,20 @@ async def download_file(session, url: str, limit: int):
                         return "big", None
                     return "ok", data
         except Exception as e:
-            print(f"realb: download {url} error {e!r}", flush=True)
+            print(f"download {url} error {e!r}", flush=True)
         await asyncio.sleep(1.5 * (attempt + 1))
     return "fail", None
 
 
-async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: str) -> int:
+async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: str,
+                      post_url_fn, referer: str) -> int:
     sem = asyncio.Semaphore(CONCURRENCY)
     limit = file_limit(ctx)
 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
         async def job(url, post_id):
             async with sem:
-                status, data = await download_file(session, url, 8_000_000)
+                status, data = await download_file(session, url, 8_000_000, referer)
             if status != "ok":
                 return None
             return url.rsplit("/", 1)[-1].split("?")[0], data, post_id
@@ -207,7 +296,7 @@ async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
         if files and (len(files) >= 10 or size + len(data) > limit):
             await flush()
         files.append(discord.File(io.BytesIO(data), filename=name))
-        embed = discord.Embed(title=f"Post #{post_id}", url=post_url(post_id), color=EMBED_COLOR)
+        embed = discord.Embed(title=f"Post #{post_id}", url=post_url_fn(post_id), color=EMBED_COLOR)
         embed.set_image(url=f"attachment://{name}")
         embed.set_footer(text=f"{tag} • {idx}/{total}")
         embeds.append(embed)
@@ -216,8 +305,8 @@ async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
     return total
 
 
-async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]],
-                      tag: str, amount: int):
+async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]], tag: str,
+                      amount: int, post_url_fn, referer: str):
     limit = file_limit(ctx)
     sent, too_big, failed = 0, 0, 0
 
@@ -225,7 +314,7 @@ async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]],
         for url, post_id in posts:
             if sent >= amount:
                 break
-            status, data = await download_file(session, url, limit)
+            status, data = await download_file(session, url, limit, referer)
             if status == "big":
                 too_big += 1
                 continue
@@ -235,11 +324,66 @@ async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]],
             name = url.rsplit("/", 1)[-1].split("?")[0]
             sent += 1
             await ctx.send(
-                content=f"Post #{post_id} • {tag} • {sent}/{amount}\n<{post_url(post_id)}>",
+                content=f"Post #{post_id} • {tag} • {sent}/{amount}\n<{post_url_fn(post_id)}>",
                 file=discord.File(io.BytesIO(data), filename=name),
             )
             await asyncio.sleep(1.5)
     return sent, too_big, failed
+
+
+async def run_image_command(ctx: commands.Context, tag: str, amount: int,
+                            fetch_fn, post_url_fn, referer: str, label: str):
+    if not nsfw_only(ctx):
+        return await ctx.send("This command only works in NSFW channels.")
+
+    amount = max(1, min(amount, MAX_AMOUNT))
+    async with ctx.typing():
+        try:
+            posts, stats = await fetch_fn(tag, amount, "image")
+            if not posts:
+                return await ctx.send(f"No results ({stats['stop']}).")
+            sent = await send_images(ctx, posts, tag, post_url_fn, referer)
+        except Exception as e:
+            print(f"{label} error: {e!r}", flush=True)
+            return await ctx.send("Couldn't reach the source. Try again later.")
+
+    if not sent:
+        return await ctx.send("Found posts but couldn't download the images.")
+    if sent < amount:
+        await ctx.send(
+            f"Sent {sent} of {amount}. Stopped because: {stats['stop']}. "
+            f"Scanned {stats['scanned']} posts over {stats['pages']} pages "
+            f"(videos skipped: {stats['skipped_type']}, blocked: {stats['blocked']}, "
+            f"failed: {stats['failed']})."
+        )
+
+
+async def run_video_command(ctx: commands.Context, tag: str, amount: int,
+                            fetch_fn, post_url_fn, referer: str, label: str):
+    if not nsfw_only(ctx):
+        return await ctx.send("This command only works in NSFW channels.")
+
+    amount = max(1, min(amount, MAX_VIDEOS))
+    async with ctx.typing():
+        try:
+            posts, stats = await fetch_fn(tag, amount * 2, "video")
+            if not posts:
+                return await ctx.send(f"No video results ({stats['stop']}).")
+            sent, too_big, failed = await send_videos(ctx, posts, tag, amount, post_url_fn, referer)
+        except Exception as e:
+            print(f"{label} error: {e!r}", flush=True)
+            return await ctx.send("Couldn't reach the source. Try again later.")
+
+    if not sent:
+        return await ctx.send(
+            f"Found videos but couldn't send any (too big for this server: {too_big}, "
+            f"download failed: {failed})."
+        )
+    if sent < amount:
+        await ctx.send(
+            f"Sent {sent} of {amount}. Skipped {too_big} videos over this server's upload "
+            f"limit and {failed} failed downloads. Stopped because: {stats['stop']}."
+        )
 
 
 @bot.event
@@ -255,8 +399,8 @@ async def ping(ctx):
 @bot.command(name="rawhtml")
 @commands.is_owner()
 async def rawhtml(ctx, *, url: str):
-    if not url.startswith(BASE):
-        return await ctx.send("Only realbooru.com URLs.")
+    if not (url.startswith(REALBOORU_BASE) or url.startswith(RULE34_BASE)):
+        return await ctx.send("Only realbooru.com or rule34.xxx URLs.")
     async with aiohttp.ClientSession(headers=HEADERS) as session:
         async with session.get(url) as r:
             text = await r.text()
@@ -264,70 +408,37 @@ async def rawhtml(ctx, *, url: str):
                    file=discord.File(io.BytesIO(text.encode()), "page.html"))
 
 
-def nsfw_only(ctx: commands.Context) -> bool:
-    return isinstance(ctx.channel, discord.TextChannel) and ctx.channel.is_nsfw()
-
-
 @bot.command(name="realb")
 async def realb(ctx: commands.Context, tag: str, amount: int = 1):
-    if not nsfw_only(ctx):
-        return await ctx.send("This command only works in NSFW channels.")
-
-    amount = max(1, min(amount, MAX_AMOUNT))
-    async with ctx.typing():
-        try:
-            posts, stats = await fetch_realbooru(tag, amount, "image")
-            if not posts:
-                return await ctx.send(f"No results ({stats['stop']}).")
-            sent = await send_images(ctx, posts, tag)
-        except Exception as e:
-            print(f"realb error: {e!r}", flush=True)
-            return await ctx.send("Couldn't reach Realbooru. Try again later.")
-
-    if not sent:
-        return await ctx.send("Found posts but couldn't download the images.")
-    if sent < amount:
-        await ctx.send(
-            f"Sent {sent} of {amount}. Stopped because: {stats['stop']}. "
-            f"Scanned {stats['scanned']} posts over {stats['pages']} pages "
-            f"(videos skipped: {stats['skipped_type']}, blocked: {stats['blocked']}, "
-            f"failed: {stats['failed']})."
-        )
+    await run_image_command(ctx, tag, amount, fetch_realbooru, realbooru_post_url,
+                            REALBOORU_BASE, "realb")
 
 
 @bot.command(name="realbv")
 async def realbv(ctx: commands.Context, tag: str, amount: int = 1):
-    if not nsfw_only(ctx):
-        return await ctx.send("This command only works in NSFW channels.")
+    await run_video_command(ctx, tag, amount, fetch_realbooru, realbooru_post_url,
+                            REALBOORU_BASE, "realbv")
 
-    amount = max(1, min(amount, MAX_VIDEOS))
-    async with ctx.typing():
-        try:
-            posts, stats = await fetch_realbooru(tag, amount * 2, "video")
-            if not posts:
-                return await ctx.send(f"No video results ({stats['stop']}).")
-            sent, too_big, failed = await send_videos(ctx, posts, tag, amount)
-        except Exception as e:
-            print(f"realbv error: {e!r}", flush=True)
-            return await ctx.send("Couldn't reach Realbooru. Try again later.")
 
-    if not sent:
-        return await ctx.send(
-            f"Found videos but couldn't send any (too big for this server: {too_big}, "
-            f"download failed: {failed})."
-        )
-    if sent < amount:
-        await ctx.send(
-            f"Sent {sent} of {amount}. Skipped {too_big} videos over this server's upload "
-            f"limit and {failed} failed downloads. Stopped because: {stats['stop']}."
-        )
+@bot.command(name="34")
+async def rule34(ctx: commands.Context, tag: str, amount: int = 1):
+    await run_image_command(ctx, tag, amount, fetch_rule34, rule34_post_url,
+                            RULE34_BASE, "34")
+
+
+@bot.command(name="34v")
+async def rule34v(ctx: commands.Context, tag: str, amount: int = 1):
+    await run_video_command(ctx, tag, amount, fetch_rule34, rule34_post_url,
+                            RULE34_BASE, "34v")
 
 
 @realb.error
 @realbv.error
+@rule34.error
+@rule34v.error
 async def realb_error(ctx: commands.Context, error: commands.CommandError):
     if isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: `L.realb <tag> <amount>` or `L.realbv <tag> <amount>`. "
+        await ctx.send("Usage: `L.realb <tag> <amount>`, `L.realbv`, `L.34`, or `L.34v`. "
                        "Use underscores for multi-word tags.")
     elif isinstance(error, commands.BadArgument):
         await ctx.send("Amount must be a number.")
