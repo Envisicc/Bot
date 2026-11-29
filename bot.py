@@ -3,6 +3,7 @@ import io
 import os
 import random
 import re
+import traceback
 from urllib.parse import urljoin
 
 import aiohttp
@@ -295,9 +296,14 @@ async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
     for idx, (name, data, post_id) in enumerate(results, start=1):
         if files and (len(files) >= 10 or size + len(data) > limit):
             await flush()
-        files.append(discord.File(io.BytesIO(data), filename=name))
+        # Realbooru (and boorus generally) can have multiple post IDs pointing
+        # at the same uploaded file. Two attachments with the same filename in
+        # one Discord message get the whole send rejected, so the post ID is
+        # folded into the filename to guarantee uniqueness regardless of hash.
+        safe_name = f"{post_id}_{name}"
+        files.append(discord.File(io.BytesIO(data), filename=safe_name))
         embed = discord.Embed(title=f"Post #{post_id}", url=post_url_fn(post_id), color=EMBED_COLOR)
-        embed.set_image(url=f"attachment://{name}")
+        embed.set_image(url=f"attachment://{safe_name}")
         embed.set_footer(text=f"{tag} • {idx}/{total}")
         embeds.append(embed)
         size += len(data)
@@ -345,6 +351,7 @@ async def run_image_command(ctx: commands.Context, tag: str, amount: int,
             sent = await send_images(ctx, posts, tag, post_url_fn, referer)
         except Exception as e:
             print(f"{label} error: {e!r}", flush=True)
+            traceback.print_exc()
             return await ctx.send("Couldn't reach the source. Try again later.")
 
     if not sent:
@@ -372,6 +379,7 @@ async def run_video_command(ctx: commands.Context, tag: str, amount: int,
             sent, too_big, failed = await send_videos(ctx, posts, tag, amount, post_url_fn, referer)
         except Exception as e:
             print(f"{label} error: {e!r}", flush=True)
+            traceback.print_exc()
             return await ctx.send("Couldn't reach the source. Try again later.")
 
     if not sent:
