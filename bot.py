@@ -78,6 +78,24 @@ def nsfw_only(ctx: commands.Context) -> bool:
     return isinstance(ctx.channel, discord.TextChannel) and ctx.channel.is_nsfw()
 
 
+MAX_TAGS = 40
+
+
+def parse_tags_and_amount(args: tuple[str, ...]):
+    """L.34 tag1 tag2 ... tagN [amount] -- the trailing token is the amount
+    only if it's a bare integer, otherwise every token is a tag and amount
+    defaults to 1. Returns (tags, amount, truncated)."""
+    if not args:
+        return [], 1, False
+    tokens = list(args)
+    amount = 1
+    if tokens[-1].lstrip("-").isdigit():
+        amount = int(tokens.pop())
+    truncated = len(tokens) > MAX_TAGS
+    tokens = tokens[:MAX_TAGS]
+    return tokens, amount, truncated
+
+
 async def get_html(session, url: str, params: dict):
     for attempt in range(RETRIES):
         try:
@@ -443,24 +461,38 @@ async def realbv(ctx: commands.Context, tag: str, amount: int = 1):
 
 
 @bot.command(name="34")
-async def rule34(ctx: commands.Context, tag: str, amount: int = 1):
-    await run_image_command(ctx, tag, amount, fetch_rule34, rule34_post_url,
+async def rule34(ctx: commands.Context, *args: str):
+    tags, amount, truncated = parse_tags_and_amount(args)
+    if not tags:
+        return await ctx.send(
+            f"Usage: `L.34 <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags). "
+            "Use underscores for multi-word tags."
+        )
+    if truncated:
+        await ctx.send(f"Max {MAX_TAGS} tags — using the first {MAX_TAGS}.")
+    await run_image_command(ctx, " ".join(tags), amount, fetch_rule34, rule34_post_url,
                             RULE34_BASE, "34")
 
 
 @bot.command(name="34v")
-async def rule34v(ctx: commands.Context, tag: str, amount: int = 1):
-    await run_video_command(ctx, tag, amount, fetch_rule34, rule34_post_url,
+async def rule34v(ctx: commands.Context, *args: str):
+    tags, amount, truncated = parse_tags_and_amount(args)
+    if not tags:
+        return await ctx.send(
+            f"Usage: `L.34v <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags). "
+            "Use underscores for multi-word tags."
+        )
+    if truncated:
+        await ctx.send(f"Max {MAX_TAGS} tags — using the first {MAX_TAGS}.")
+    await run_video_command(ctx, " ".join(tags), amount, fetch_rule34, rule34_post_url,
                             RULE34_BASE, "34v")
 
 
 @realb.error
 @realbv.error
-@rule34.error
-@rule34v.error
 async def realb_error(ctx: commands.Context, error: commands.CommandError):
     if isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: `L.realb <tag> <amount>`, `L.realbv`, `L.34`, or `L.34v`. "
+        await ctx.send("Usage: `L.realb <tag> <amount>` or `L.realbv <tag> <amount>`. "
                        "Use underscores for multi-word tags.")
     elif isinstance(error, commands.BadArgument):
         await ctx.send("Amount must be a number.")
