@@ -48,11 +48,6 @@ BALBUMS_BASE = "https://balbums.st/"
 BALBUMS_PER_PAGE = 100
 BALBUMS_MAX_PAGES = 60
 
-BUNKR_DEFAULT_BASE = "https://bunkr.cr"
-BUNKR_ALBUM_RE = re.compile(
-    r"(https?://[^\s/]*bunkr\.[a-z]+)/a/([A-Za-z0-9_-]+)", re.I
-)
-BUNKR_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 MEDIA_EXT_RE = re.compile(
     r"\.(?:jpe?g|png|gif|webp|mp4|webm|mov|m4v)(?:\?|$)", re.I
 )
@@ -115,10 +110,6 @@ def file_limit(ctx: commands.Context) -> int:
     return file_limit_guild(ctx.guild)
 
 
-def nsfw_only(ctx: commands.Context) -> bool:
-    return isinstance(ctx.channel, discord.TextChannel) and ctx.channel.is_nsfw()
-
-
 MAX_TAGS = 40
 
 
@@ -169,7 +160,6 @@ async def resolve_realbooru_media(session, sem, post_id: str, file_hash: str, ki
               or re.search(r'<video[^>]+src="([^"]+)"', page, re.I))
         url = mm.group(1) if mm else None
     if not url:
-        print(f"realb: post {post_id} no {kind} url found", flush=True)
         return None
     import html as htmllib
     return urljoin(REALBOORU_BASE, htmllib.unescape(url)), post_id
@@ -312,10 +302,6 @@ async def fetch_rule34(tag: str, want: int, kind: str):
 
 # ---------------- balbums.st index scraper ----------------
 
-def balbums_album_url(album_id: str) -> str:
-    return f"https://bunkr.cr/a/{album_id}"
-
-
 def parse_balbums_cards(page_html: str) -> list[dict]:
     import html as htmllib
     cards = []
@@ -415,21 +401,9 @@ async def fetch_balbums(query: str, want: int, kind: str):
 
 # ---------------- Bunkr album resolver ----------------
 
-def parse_bunkr_album_ref(ref: str):
-    ref = (ref or "").strip()
-    m = BUNKR_ALBUM_RE.search(ref)
-    if m:
-        return f"{m.group(1)}/a/{m.group(2)}"
-    m = re.search(r"bunkr\.[a-z]+/a/([A-Za-z0-9_-]+)", ref, re.I)
-    if m:
-        return f"{BUNKR_DEFAULT_BASE}/a/{m.group(1)}"
-    if BUNKR_ID_RE.fullmatch(ref):
-        return f"{BUNKR_DEFAULT_BASE}/a/{ref}"
-    return None
-
-
 def parse_bunkr_album_page(page_html: str, album_url: str):
     import html as htmllib
+    import json
     page_html = page_html.replace("\\/", "/")
     title_m = (
         re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]*)"', page_html, re.I)
@@ -451,6 +425,16 @@ def parse_bunkr_album_page(page_html: str, album_url: str):
         if full not in seen:
             seen.add(full)
             files.append(full)
+
+    if not files:
+        next_data = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', page_html, re.S)
+        if next_data:
+            for m in re.finditer(r'"(/f/[^"]+)"', next_data.group(1)):
+                href = htmllib.unescape(m.group(1))
+                full = urljoin(album_url, href)
+                if full not in seen:
+                    seen.add(full)
+                    files.append(full)
 
     if not files:
         for m in re.finditer(
@@ -477,11 +461,12 @@ async def resolve_bunkr_file(session, sem, file_url: str, album_url: str):
 
     page = page.replace("\\/", "/")
     candidates = []
+
     for pat in (
         r'<video[^>]+src="([^"]+)"',
         r'<source[^>]+src="([^"]+)"',
         r'<img[^>]+src="([^"]+)"',
-        r'href="([^"]*?/download/[^"]+)"',
+        r'href="([^"]+)"[^>]*?download',
         r'(https?://[^"\'\s<>]+?\.(?:jpe?g|png|gif|webp|mp4|webm|mov|m4v)(?:\?[^"\'\s<>]*)?)',
     ):
         for m in re.finditer(pat, page, re.I):
@@ -515,7 +500,6 @@ def media_name(url: str, fallback: str) -> str:
 
 
 async def fetch_album_items(album_url: str, amount: int):
-    """Returns (title, items, error). items = list of (direct_url, page_url, kind, name)."""
     try:
         async with aiohttp.ClientSession(headers=HEADERS) as session:
             page = await get_html(session, album_url, {})
@@ -554,11 +538,19 @@ async def fetch_album_items(album_url: str, amount: int):
 # ---------------- shared download / send ----------------
 
 async def download_file(session, url: str, limit: int, referer: str):
+    headers = {
+        "User-Agent": HEADERS["User-Agent"],
+        "Referer": referer,
+        "Origin": "https://bunkr.cr",
+        "Accept": "*/*"
+    }
     for attempt in range(RETRIES):
         try:
-            async with session.get(url, headers={"Referer": referer}) as r:
+            async with session.get(url, headers=headers) as r:
                 if r.status != 200:
                     print(f"download {url} status={r.status}", flush=True)
+                    if r.status in (403, 404):
+                        break
                 else:
                     length = int(r.headers.get("Content-Length") or 0)
                     if length > limit:
@@ -645,7 +637,8 @@ async def send_album_media(channel, guild, items, album_title, album_url):
         async def job(item):
             direct, page_url, kind, name = item
             async with sem:
-                status, data = await download_file(session, direct, limit, album_url)
+                # Pass page_url as referer so Bunkr's CDN accepts the request
+                status, data = await download_file(session, direct, limit, page_url)
             if status != "ok":
                 return None
             return direct, page_url, kind, name, data
@@ -697,10 +690,6 @@ async def send_album_media(channel, guild, items, album_title, album_url):
 # ---------------- Interactive album viewer ----------------
 
 class BalbumsViewer(discord.ui.View):
-    """Click-through balbums.st browser. Shows one album card per page with
-    Prev/Next navigation and an inline 👁 button that resolves the album and
-    posts its media directly in this channel."""
-
     def __init__(self, cards, query, kind_label, author_id):
         super().__init__(timeout=600)
         self.cards = cards
@@ -761,9 +750,13 @@ class BalbumsViewer(discord.ui.View):
             interaction.channel, interaction.guild, items,
             title or card["title"] or "Bunkr album", card["url"],
         )
+        if sent == 0:
+            return await interaction.followup.send(
+                f"❌ Found **{len(items)}** file(s) in **{title or card['title']}**, but Bunkr's CDN blocked the download.",
+                ephemeral=True,
+            )
         await interaction.followup.send(
-            f"✅ Sent **{sent}** item(s) from **{title or card['title']}**. "
-            f"For more, use `L.album {card['id']} <n>`.",
+            f"✅ Sent **{sent}** item(s) from **{title or card['title']}**.",
             ephemeral=True,
         )
 
@@ -844,29 +837,6 @@ async def run_balbums_command(ctx, query, amount, kind):
         await ctx.send(
             f"Only {len(cards)} of {amount} album(s) available — {stats['stop']}."
         )
-
-
-async def run_album_command(ctx, ref, amount):
-    album_url = parse_bunkr_album_ref(ref)
-    if not album_url:
-        return await ctx.send(
-            "Usage: `L.album <bunkr album url or id> [amount]`\n"
-            "Example: `L.album https://bunkr.cr/a/AbCdEf123 12`"
-        )
-
-    amount = max(1, min(amount, MAX_AMOUNT))
-
-    async with ctx.typing():
-        title, items, err = await fetch_album_items(album_url, amount)
-        if err:
-            return await ctx.send(f"❌ {err}.")
-        if not items:
-            return await ctx.send("Found the album but couldn't resolve any media.")
-        sent = await send_album_media(ctx.channel, ctx.guild, items,
-                                      title or "Bunkr album", album_url)
-
-    if sent < amount:
-        await ctx.send(f"Sent {sent} of {amount} album items.")
 
 
 # ---------------- commands ----------------
@@ -958,11 +928,6 @@ async def balbv(ctx, *args: str):
     if truncated:
         await ctx.send(f"Max {MAX_TAGS} tokens — using the first {MAX_TAGS}.")
     await run_balbums_command(ctx, " ".join(tags), amount, "video")
-
-
-@bot.command(name="album", aliases=["balbview", "balba"])
-async def album(ctx, ref: str, amount: int = 10):
-    await run_album_command(ctx, ref, amount)
 
 
 @realb.error
