@@ -19,7 +19,7 @@ CONCURRENCY = 4
 RETRIES = 3
 EMBED_COLOR = 0x9B59B6
 DEFAULT_FILE_LIMIT = 10_000_000
-ALBUM_PREVIEW_AMOUNT = 12
+ALBUM_PREVIEW_AMOUNT = 20
 BLOCKED = {
     "loli", "lolicon", "shota", "shotacon", "child", "children", "underage",
     "underaged", "minor", "toddler", "infant", "preteen", "teen", "teens",
@@ -425,42 +425,47 @@ def parse_bunkr_album_page(page_html: str, album_url: str):
             seen.add(full)
             files.append(full)
 
-    if not files:
-        next_data = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', page_html, re.S)
-        if next_data:
-            for m in re.finditer(r'"(/f/[^"]+)"', next_data.group(1)):
-                href = htmllib.unescape(m.group(1))
-                full = urljoin(album_url, href)
-                if full not in seen:
-                    seen.add(full)
-                    files.append(full)
-
-    if not files:
-        for m in re.finditer(
-            r'https?://[^"\'\s<>]+?\.(?:jpe?g|png|gif|webp|mp4|webm|mov|m4v)(?:\?[^"\'\s<>]*)?',
-            page_html, re.I,
-        ):
-            url = htmllib.unescape(m.group(0))
-            if url not in seen:
-                seen.add(url)
-                files.append(url)
-
     return title, files
 
 
 async def resolve_bunkr_file(session, sem, file_url: str, album_url: str):
     import html as htmllib
+    import json
     if MEDIA_EXT_RE.search(file_url) and "/f/" not in file_url:
         return file_url, file_url
 
+    file_id = file_url.rstrip('/').split('/')[-1]
+    base_url = "/".join(album_url.split("/")[:3])
+    
     async with sem:
+        # Try Bunkr File API first to bypass Cloudflare
+        api_url = f"{base_url}/api/v1/files/{file_id}"
+        api_text = await get_html(session, api_url, {})
+        if api_text:
+            try:
+                data = json.loads(api_text)
+                direct = data.get("cdnUrl") or data.get("url") or data.get("direct_url")
+                if direct:
+                    return htmllib.unescape(direct), file_url
+            except Exception:
+                pass
+
+        # Fallback to page scrape
         page = await get_html(session, file_url, {})
+        await asyncio.sleep(0.5)
+        
     if page is None:
         return None
 
     page = page.replace("\\/", "/")
-    candidates = []
+    
+    next_data = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', page, re.S)
+    if next_data:
+        m = re.search(r'"(https?://[^"]+?\.(?:jpe?g|png|gif|webp|mp4|webm|mov|m4v)(?:\?[^"]*)?)"', next_data.group(1), re.I)
+        if m:
+            return htmllib.unescape(m.group(1)), file_url
 
+    candidates = []
     for pat in (
         r'<video[^>]+src="([^"]+)"',
         r'<source[^>]+src="([^"]+)"',
@@ -500,15 +505,40 @@ def media_name(url: str, fallback: str) -> str:
 
 async def fetch_album_items(album_url: str, amount: int):
     try:
+        album_id = album_url.rstrip('/').split('/')[-1]
+        base_url = "/".join(album_url.split("/")[:3])
+        api_url = f"{base_url}/api/v1/albums/{album_id}"
+        
         async with aiohttp.ClientSession(headers=HEADERS) as session:
-            page = await get_html(session, album_url, {})
-            if page is None:
-                return None, [], {}, "network or challenge"
-            title, files = parse_bunkr_album_page(page, album_url)
+            # Try Bunkr Album API first to get full list
+            api_text = await get_html(session, api_url, {})
+            title = ""
+            files = []
+            
+            if api_text:
+                try:
+                    import json
+                    data = json.loads(api_text)
+                    title = data.get("name", "")
+                    for f in data.get("files", []):
+                        slug = f.get("slug") or f.get("id")
+                        if slug:
+                            files.append(f"{base_url}/f/{slug}")
+                except Exception as e:
+                    print(f"Album API parse error: {e}", flush=True)
+
+            # Fallback to HTML
+            if not files:
+                page = await get_html(session, album_url, {})
+                if page is None:
+                    return None, [], {}, "network or challenge"
+                title, files = parse_bunkr_album_page(page, album_url)
+
             if is_balb_blocked(title):
                 return None, [], {}, "blocked by age filter"
             if not files:
                 return None, [], {}, "no files found in album"
+                
             files = [f for f in files if not is_balb_blocked(f)]
             files = files[: amount * 3]
 
@@ -528,9 +558,7 @@ async def fetch_album_items(album_url: str, amount: int):
                 if len(items) >= amount:
                     break
                 
-            # Grab cookies to bypass Cloudflare CDN checks
             cookies = {c.key: c.value for c in session.cookie_jar}
-            
         return title, items, cookies, None
     except Exception as e:
         print(f"fetch_album_items error: {e!r}", flush=True)
@@ -541,7 +569,6 @@ async def fetch_album_items(album_url: str, amount: int):
 # ---------------- shared download / send ----------------
 
 async def download_file(session, url: str, limit: int, referer: str, cookies=None):
-    # Spoof a browser loading a media file on a page
     headers = {
         "User-Agent": HEADERS["User-Agent"],
         "Referer": referer,
@@ -647,7 +674,6 @@ async def send_album_media(channel, guild, items, album_title, album_url, cookie
         async def job(item):
             direct, page_url, kind, name = item
             async with sem:
-                # Pass page_url as referer and cookies to bypass CF blocks
                 status, data = await download_file(session, direct, limit, page_url, cookies)
             if status != "ok":
                 return None
