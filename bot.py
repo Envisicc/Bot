@@ -403,7 +403,6 @@ async def fetch_balbums(query: str, want: int, kind: str):
 
 def parse_bunkr_album_page(page_html: str, album_url: str):
     import html as htmllib
-    import json
     page_html = page_html.replace("\\/", "/")
     title_m = (
         re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]*)"', page_html, re.I)
@@ -504,12 +503,12 @@ async def fetch_album_items(album_url: str, amount: int):
         async with aiohttp.ClientSession(headers=HEADERS) as session:
             page = await get_html(session, album_url, {})
             if page is None:
-                return None, [], "network or challenge"
+                return None, [], {}, "network or challenge"
             title, files = parse_bunkr_album_page(page, album_url)
             if is_balb_blocked(title):
-                return None, [], "blocked by age filter"
+                return None, [], {}, "blocked by age filter"
             if not files:
-                return None, [], "no files found in album"
+                return None, [], {}, "no files found in album"
             files = [f for f in files if not is_balb_blocked(f)]
             files = files[: amount * 3]
 
@@ -528,22 +527,33 @@ async def fetch_album_items(album_url: str, amount: int):
                 items.append((direct, page_url, media_kind(direct), name))
                 if len(items) >= amount:
                     break
-        return title, items, None
+                
+            # Grab cookies to bypass Cloudflare CDN checks
+            cookies = {c.key: c.value for c in session.cookie_jar}
+            
+        return title, items, cookies, None
     except Exception as e:
         print(f"fetch_album_items error: {e!r}", flush=True)
         traceback.print_exc()
-        return None, [], "unexpected error"
+        return None, [], {}, "unexpected error"
 
 
 # ---------------- shared download / send ----------------
 
-async def download_file(session, url: str, limit: int, referer: str):
+async def download_file(session, url: str, limit: int, referer: str, cookies=None):
+    # Spoof a browser loading a media file on a page
     headers = {
         "User-Agent": HEADERS["User-Agent"],
         "Referer": referer,
         "Origin": "https://bunkr.cr",
-        "Accept": "*/*"
+        "Accept": "*/*",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "cross-site"
     }
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        
     for attempt in range(RETRIES):
         try:
             async with session.get(url, headers=headers) as r:
@@ -629,7 +639,7 @@ async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
     return sent, too_big, failed
 
 
-async def send_album_media(channel, guild, items, album_title, album_url):
+async def send_album_media(channel, guild, items, album_title, album_url, cookies=None):
     limit = file_limit_guild(guild)
     sem = asyncio.Semaphore(CONCURRENCY)
 
@@ -637,8 +647,8 @@ async def send_album_media(channel, guild, items, album_title, album_url):
         async def job(item):
             direct, page_url, kind, name = item
             async with sem:
-                # Pass page_url as referer so Bunkr's CDN accepts the request
-                status, data = await download_file(session, direct, limit, page_url)
+                # Pass page_url as referer and cookies to bypass CF blocks
+                status, data = await download_file(session, direct, limit, page_url, cookies)
             if status != "ok":
                 return None
             return direct, page_url, kind, name, data
@@ -740,21 +750,26 @@ class BalbumsViewer(discord.ui.View):
     async def view(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(thinking=True)
         card = self.cards[self.idx]
-        title, items, err = await fetch_album_items(card["url"], ALBUM_PREVIEW_AMOUNT)
+        
+        title, items, cookies, err = await fetch_album_items(card["url"], ALBUM_PREVIEW_AMOUNT)
+        
         if err or not items:
             return await interaction.followup.send(
                 f"❌ Couldn't open **{card['title'] or card['id']}** ({err or 'empty'}).",
                 ephemeral=True,
             )
+            
         sent = await send_album_media(
             interaction.channel, interaction.guild, items,
-            title or card["title"] or "Bunkr album", card["url"],
+            title or card["title"] or "Bunkr album", card["url"], cookies
         )
+        
         if sent == 0:
             return await interaction.followup.send(
                 f"❌ Found **{len(items)}** file(s) in **{title or card['title']}**, but Bunkr's CDN blocked the download.",
                 ephemeral=True,
             )
+            
         await interaction.followup.send(
             f"✅ Sent **{sent}** item(s) from **{title or card['title']}**.",
             ephemeral=True,
