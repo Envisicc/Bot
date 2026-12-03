@@ -47,6 +47,9 @@ RULE34_API = "https://api.rule34.xxx/index.php"
 RULE34_API_KEY = os.environ.get("RULE34_API_KEY", "")
 RULE34_USER_ID = os.environ.get("RULE34_USER_ID", "")
 
+BALBUMS_BASE = "https://balbums.st/"
+BALBUMS_API = "https://balbums.st/index.php"
+
 intents = discord.Intents.default()
 intents.message_content = True
 
@@ -285,6 +288,88 @@ async def fetch_rule34(tag: str, want: int, kind: str):
     return out[:want], stats
 
 
+# ---------------- balbums.st (Gelbooru-style DAPI) ----------------
+
+def balbums_post_url(post_id: str) -> str:
+    return f"{BALBUMS_BASE}index.php?page=post&s=view&id={post_id}"
+
+
+async def fetch_balbums(tag: str, want: int, kind: str):
+    import json as jsonlib
+
+    stats = {"scanned": 0, "skipped_type": 0, "blocked": 0, "failed": 0,
+             "pages": 0, "stop": "reached amount"}
+    if is_blocked(tag):
+        stats["stop"] = "tag blocked"
+        return [], stats
+    tag = tag.strip()
+    found: dict[str, str] = {}
+    seen: set[str] = set()
+    api_page_size = 100
+
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
+        for page in range(MAX_PAGES):
+            if len(found) >= want:
+                break
+            params = {
+                "page": "dapi", "s": "post", "q": "index", "json": 1,
+                "limit": api_page_size, "pid": page, "tags": tag,
+            }
+            text = await get_html(session, BALBUMS_API, params)
+            if text is None:
+                stats["stop"] = f"balbums stopped answering at page {page + 1}"
+                break
+            try:
+                data = jsonlib.loads(text) if text.strip() else []
+            except jsonlib.JSONDecodeError:
+                stats["stop"] = "balbums returned something unexpected"
+                print(f"balbums: bad json page={page} head={text[:150]!r}", flush=True)
+                break
+            if isinstance(data, list):
+                posts = data
+            elif isinstance(data, dict):
+                posts = data.get("post") or []
+            else:
+                stats["stop"] = f"balbums said: {data}"
+                print(f"balbums: non-list/dict response page={page} data={data!r}", flush=True)
+                break
+            print(f"balbums: page={page} posts={len(posts)} found={len(found)}", flush=True)
+            if not posts:
+                stats["stop"] = "ran out of posts for that tag"
+                break
+            stats["pages"] += 1
+
+            for p in posts:
+                post_id = str(p.get("id", ""))
+                if not post_id or post_id in seen:
+                    continue
+                seen.add(post_id)
+                stats["scanned"] += 1
+                tags_str = p.get("tags", "") or ""
+                if is_blocked(tags_str):
+                    stats["blocked"] += 1
+                    continue
+                url = p.get("file_url") or ""
+                if not url:
+                    stats["failed"] += 1
+                    continue
+                is_video = url.lower().endswith(VIDEO_EXTS)
+                if is_video != (kind == "video"):
+                    stats["skipped_type"] += 1
+                    continue
+                found[url] = post_id
+                if len(found) >= want:
+                    break
+            await asyncio.sleep(0.2)
+        else:
+            stats["stop"] = f"hit the {MAX_PAGES}-page scan limit"
+
+    out = list(found.items())
+    random.shuffle(out)
+    print(f"balbums: {kind} candidates={len(out)} stats={stats}", flush=True)
+    return out[:want], stats
+
+
 # ---------------- shared download / send pipeline ----------------
 
 async def download_file(session, url: str, limit: int, referer: str):
@@ -439,8 +524,9 @@ async def ping(ctx):
 @bot.command(name="rawhtml")
 @commands.is_owner()
 async def rawhtml(ctx, *, url: str):
-    if not (url.startswith(REALBOORU_BASE) or url.startswith(RULE34_BASE)):
-        return await ctx.send("Only realbooru.com or rule34.xxx URLs.")
+    if not (url.startswith(REALBOORU_BASE) or url.startswith(RULE34_BASE)
+            or url.startswith(BALBUMS_BASE)):
+        return await ctx.send("Only realbooru.com, rule34.xxx, or balbums.st URLs.")
     async with aiohttp.ClientSession(headers=HEADERS) as session:
         async with session.get(url) as r:
             text = await r.text()
@@ -486,6 +572,34 @@ async def rule34v(ctx: commands.Context, *args: str):
         await ctx.send(f"Max {MAX_TAGS} tags — using the first {MAX_TAGS}.")
     await run_video_command(ctx, " ".join(tags), amount, fetch_rule34, rule34_post_url,
                             RULE34_BASE, "34v")
+
+
+@bot.command(name="balb")
+async def balb(ctx: commands.Context, *args: str):
+    tags, amount, truncated = parse_tags_and_amount(args)
+    if not tags:
+        return await ctx.send(
+            f"Usage: `L.balb <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags). "
+            "Use underscores for multi-word tags."
+        )
+    if truncated:
+        await ctx.send(f"Max {MAX_TAGS} tags — using the first {MAX_TAGS}.")
+    await run_image_command(ctx, " ".join(tags), amount, fetch_balbums, balbums_post_url,
+                            BALBUMS_BASE, "balb")
+
+
+@bot.command(name="balbv")
+async def balbv(ctx: commands.Context, *args: str):
+    tags, amount, truncated = parse_tags_and_amount(args)
+    if not tags:
+        return await ctx.send(
+            f"Usage: `L.balbv <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags). "
+            "Use underscores for multi-word tags."
+        )
+    if truncated:
+        await ctx.send(f"Max {MAX_TAGS} tags — using the first {MAX_TAGS}.")
+    await run_video_command(ctx, " ".join(tags), amount, fetch_balbums, balbums_post_url,
+                            BALBUMS_BASE, "balbv")
 
 
 @realb.error
