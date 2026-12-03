@@ -19,6 +19,7 @@ CONCURRENCY = 4
 RETRIES = 3
 EMBED_COLOR = 0x9B59B6
 DEFAULT_FILE_LIMIT = 10_000_000
+ALBUM_PREVIEW_AMOUNT = 12
 BLOCKED = {
     "loli", "lolicon", "shota", "shotacon", "child", "children", "underage",
     "underaged", "minor", "toddler", "infant", "preteen", "teen", "teens",
@@ -40,30 +41,22 @@ THUMB_RE = re.compile(
 
 RULE34_BASE = "https://rule34.xxx/"
 RULE34_API = "https://api.rule34.xxx/index.php"
-# Rule34 now requires an API key + user ID on every request (get them from
-# rule34.xxx -> My Account -> Options -> API Access Credentials). Without
-# these it returns HTTP 200 with the literal text "Missing authentication"
-# instead of JSON, which is why this must be sent on every call below.
 RULE34_API_KEY = os.environ.get("RULE34_API_KEY", "")
 RULE34_USER_ID = os.environ.get("RULE34_USER_ID", "")
 
-# balbums.st is a server-rendered index of Bunkr albums (no DAPI, no media).
-# The gallery page is just `/?search=...&mode=...&per=...&sort=...&page=...`
-# with album cards laid out as <a href="https://bunkr.cr/a/<id>"> blocks.
-# /topvideos is the video-tagged variant of the same page.
 BALBUMS_BASE = "https://balbums.st/"
 BALBUMS_PER_PAGE = 100
 BALBUMS_MAX_PAGES = 60
 
-# Balbums titles are user-set and the index is open. Two filter layers:
-#
-#   1. SUBSTR - unambiguous CSAM/kiddie terms. Never legitimately appear
-#      inside an adult performer's handle, so substring matching is safe.
-#   2. WORD   - ambiguous terms that DO appear inside real names
-#      ("urbabydollxo" contains "baby", "lilyrose" contains "lil").
-#      These only fire on exact whole-token match after splitting on
-#      non-alphanumerics. So "urbabydollxo" -> one token "urbabydollxo" ->
-#      no match. "baby doll" -> ["baby", "doll"] -> match.
+BUNKR_DEFAULT_BASE = "https://bunkr.cr"
+BUNKR_ALBUM_RE = re.compile(
+    r"(https?://[^\s/]*bunkr\.[a-z]+)/a/([A-Za-z0-9_-]+)", re.I
+)
+BUNKR_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+MEDIA_EXT_RE = re.compile(
+    r"\.(?:jpe?g|png|gif|webp|mp4|webm|mov|m4v)(?:\?|$)", re.I
+)
+
 BALB_BLOCKED_SUBSTR = (
     "loli", "lolicon", "shota", "shotacon",
     "preteen", "pre-teen",
@@ -107,19 +100,19 @@ def is_balb_blocked(text: str) -> bool:
     if not text:
         return False
     low = text.lower()
-    # Layer 1: unambiguous terms as substring.
     if any(s in low for s in BALB_BLOCKED_SUBSTR):
         return True
-    # Layer 2: ambiguous terms only as whole tokens. Split on anything
-    # non-alphanumeric so "urbabydollxo" stays one token (no match) while
-    # "baby doll" / "baby_doll" / "baby-doll" all become ["baby","doll"].
     words = set(re.split(r"[^a-z0-9]+", low))
     return bool(words & BALB_BLOCKED_WORD)
 
 
-def file_limit(ctx: commands.Context) -> int:
-    limit = ctx.guild.filesize_limit if ctx.guild else DEFAULT_FILE_LIMIT
+def file_limit_guild(guild) -> int:
+    limit = guild.filesize_limit if guild else DEFAULT_FILE_LIMIT
     return max(limit - 200_000, 1_000_000)
+
+
+def file_limit(ctx: commands.Context) -> int:
+    return file_limit_guild(ctx.guild)
 
 
 def nsfw_only(ctx: commands.Context) -> bool:
@@ -130,9 +123,6 @@ MAX_TAGS = 40
 
 
 def parse_tags_and_amount(args: tuple[str, ...]):
-    """L.34 tag1 tag2 ... tagN [amount] -- the trailing token is the amount
-    only if it's a bare integer, otherwise every token is a tag and amount
-    defaults to 1. Returns (tags, amount, truncated)."""
     if not args:
         return [], 1, False
     tokens = list(args)
@@ -158,7 +148,7 @@ async def get_html(session, url: str, params: dict):
     return None
 
 
-# ---------------- Realbooru (scraper, since its DAPI is disabled) ----------------
+# ---------------- Realbooru ----------------
 
 def realbooru_post_url(post_id: str) -> str:
     return f"{REALBOORU_BASE}index.php?page=post&s=view&id={post_id}"
@@ -207,12 +197,10 @@ async def fetch_realbooru(tag: str, want: int, kind: str):
                 stats["stop"] = f"Realbooru stopped answering at page {page + 1}"
                 break
             thumbs = THUMB_RE.findall(listing)
-            print(f"realb: page={page} thumbs={len(thumbs)} found={len(found)}", flush=True)
             if not thumbs:
                 stats["stop"] = "ran out of posts for that tag"
                 break
             stats["pages"] += 1
-
             jobs = []
             for post_id, file_hash, tags in thumbs:
                 if post_id in seen:
@@ -228,7 +216,6 @@ async def fetch_realbooru(tag: str, want: int, kind: str):
                     stats["skipped_type"] += 1
                     continue
                 jobs.append(resolve_realbooru_media(session, sem, post_id, file_hash, kind))
-
             for res in await asyncio.gather(*jobs):
                 if res:
                     found[res[0]] = res[1]
@@ -240,11 +227,10 @@ async def fetch_realbooru(tag: str, want: int, kind: str):
 
     out = list(found.items())
     random.shuffle(out)
-    print(f"realb: {kind} candidates={len(out)} stats={stats}", flush=True)
     return out[:want], stats
 
 
-# ---------------- Rule34.xxx (live Gelbooru-style DAPI) ----------------
+# ---------------- Rule34.xxx ----------------
 
 def rule34_post_url(post_id: str) -> str:
     return f"{RULE34_BASE}index.php?page=post&s=view&id={post_id}"
@@ -252,7 +238,6 @@ def rule34_post_url(post_id: str) -> str:
 
 async def fetch_rule34(tag: str, want: int, kind: str):
     import json as jsonlib
-
     stats = {"scanned": 0, "skipped_type": 0, "blocked": 0, "failed": 0,
              "pages": 0, "stop": "reached amount"}
     if is_blocked(tag):
@@ -283,25 +268,18 @@ async def fetch_rule34(tag: str, want: int, kind: str):
                 data = jsonlib.loads(text) if text.strip() else []
             except jsonlib.JSONDecodeError:
                 stats["stop"] = "Rule34 returned something unexpected"
-                print(f"rule34: bad json page={page} head={text[:150]!r}", flush=True)
                 break
             if isinstance(data, list):
                 posts = data
             elif isinstance(data, dict):
                 posts = data.get("post") or []
             else:
-                # The API sometimes answers with a bare JSON string (an error
-                # or status message) instead of a list/object, e.g. for a
-                # malformed or unsupported tag query.
                 stats["stop"] = f"Rule34 said: {data}"
-                print(f"rule34: non-list/dict response page={page} data={data!r}", flush=True)
                 break
-            print(f"rule34: page={page} posts={len(posts)} found={len(found)}", flush=True)
             if not posts:
                 stats["stop"] = "ran out of posts for that tag"
                 break
             stats["pages"] += 1
-
             for p in posts:
                 post_id = str(p.get("id", ""))
                 if not post_id or post_id in seen:
@@ -329,32 +307,17 @@ async def fetch_rule34(tag: str, want: int, kind: str):
 
     out = list(found.items())
     random.shuffle(out)
-    print(f"rule34: {kind} candidates={len(out)} stats={stats}", flush=True)
     return out[:want], stats
 
 
-# ---------------- balbums.st (server-rendered Bunkr album index) ----------------
+# ---------------- balbums.st index scraper ----------------
 
 def balbums_album_url(album_id: str) -> str:
     return f"https://bunkr.cr/a/{album_id}"
 
 
 def parse_balbums_cards(page_html: str) -> list[dict]:
-    """Pull album cards out of a balbums.st search/listing page.
-
-    Each card looks like:
-        <a href="https://bunkr.cr/a/<id>" ...>
-            ...
-            <img src="<thumb>" alt="<title>" ...>
-            ...
-            <h3 ...><title></h3>
-            ...
-            <span ...>N files</span>
-            ...
-        </a>
-    """
     import html as htmllib
-
     cards = []
     for block in page_html.split('<a href="https://bunkr.')[1:]:
         head, sep, rest = block.partition('"')
@@ -414,12 +377,9 @@ async def fetch_balbums(query: str, want: int, kind: str):
                 break
             if "bunkr" not in page_html.lower():
                 stats["stop"] = "unexpected page (possibly a Cloudflare challenge)"
-                print(f"balbums: non-index response page={page} head={page_html[:200]!r}",
-                      flush=True)
                 break
 
             cards = parse_balbums_cards(page_html)
-            print(f"balbums: page={page} cards={len(cards)} found={len(found)}", flush=True)
             if not cards:
                 stats["stop"] = "ran out of results"
                 break
@@ -450,11 +410,148 @@ async def fetch_balbums(query: str, want: int, kind: str):
             stats["stop"] = f"hit the {BALBUMS_MAX_PAGES}-page scan limit"
 
     random.shuffle(found)
-    print(f"balbums: {kind} candidates={len(found)} stats={stats}", flush=True)
     return found[:want], stats
 
 
-# ---------------- shared download / send pipeline ----------------
+# ---------------- Bunkr album resolver ----------------
+
+def parse_bunkr_album_ref(ref: str):
+    ref = (ref or "").strip()
+    m = BUNKR_ALBUM_RE.search(ref)
+    if m:
+        return f"{m.group(1)}/a/{m.group(2)}"
+    m = re.search(r"bunkr\.[a-z]+/a/([A-Za-z0-9_-]+)", ref, re.I)
+    if m:
+        return f"{BUNKR_DEFAULT_BASE}/a/{m.group(1)}"
+    if BUNKR_ID_RE.fullmatch(ref):
+        return f"{BUNKR_DEFAULT_BASE}/a/{ref}"
+    return None
+
+
+def parse_bunkr_album_page(page_html: str, album_url: str):
+    import html as htmllib
+    page_html = page_html.replace("\\/", "/")
+    title_m = (
+        re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]*)"', page_html, re.I)
+        or re.search(r"<title[^>]*>(.*?)</title>", page_html, re.I | re.S)
+    )
+    title = ""
+    if title_m:
+        title = htmllib.unescape(title_m.group(1))
+        title = re.sub(r"<[^>]+>", "", title)
+        title = re.sub(r"\s+", " ", title).strip()
+        title = re.sub(r"\s*[-|]\s*Bunkr.*$", "", title, flags=re.I).strip()
+
+    files = []
+    seen = set()
+
+    for m in re.finditer(r'href="([^"]*?/f/[^"]+)"', page_html, re.I):
+        href = htmllib.unescape(m.group(1))
+        full = urljoin(album_url, href)
+        if full not in seen:
+            seen.add(full)
+            files.append(full)
+
+    if not files:
+        for m in re.finditer(
+            r'https?://[^"\'\s<>]+?\.(?:jpe?g|png|gif|webp|mp4|webm|mov|m4v)(?:\?[^"\'\s<>]*)?',
+            page_html, re.I,
+        ):
+            url = htmllib.unescape(m.group(0))
+            if url not in seen:
+                seen.add(url)
+                files.append(url)
+
+    return title, files
+
+
+async def resolve_bunkr_file(session, sem, file_url: str, album_url: str):
+    import html as htmllib
+    if MEDIA_EXT_RE.search(file_url) and "/f/" not in file_url:
+        return file_url, file_url
+
+    async with sem:
+        page = await get_html(session, file_url, {})
+    if page is None:
+        return None
+
+    page = page.replace("\\/", "/")
+    candidates = []
+    for pat in (
+        r'<video[^>]+src="([^"]+)"',
+        r'<source[^>]+src="([^"]+)"',
+        r'<img[^>]+src="([^"]+)"',
+        r'href="([^"]*?/download/[^"]+)"',
+        r'(https?://[^"\'\s<>]+?\.(?:jpe?g|png|gif|webp|mp4|webm|mov|m4v)(?:\?[^"\'\s<>]*)?)',
+    ):
+        for m in re.finditer(pat, page, re.I):
+            url = htmllib.unescape(m.group(1))
+            url = urljoin(file_url, url)
+            if "bunkr" in url and "/f/" in url:
+                continue
+            if MEDIA_EXT_RE.search(url):
+                candidates.append(url)
+
+    for c in candidates:
+        low = c.lower()
+        if "/thumb" in low or "thumbnail" in low:
+            continue
+        return c, file_url
+    if candidates:
+        return candidates[0], file_url
+    return None
+
+
+def media_kind(url: str) -> str:
+    return "video" if url.lower().split("?")[0].endswith(VIDEO_EXTS) else "image"
+
+
+def media_name(url: str, fallback: str) -> str:
+    name = url.rsplit("/", 1)[-1].split("?")[0]
+    if not name or "." not in name:
+        name = fallback
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80]
+    return name or "file"
+
+
+async def fetch_album_items(album_url: str, amount: int):
+    """Returns (title, items, error). items = list of (direct_url, page_url, kind, name)."""
+    try:
+        async with aiohttp.ClientSession(headers=HEADERS) as session:
+            page = await get_html(session, album_url, {})
+            if page is None:
+                return None, [], "network or challenge"
+            title, files = parse_bunkr_album_page(page, album_url)
+            if is_balb_blocked(title):
+                return None, [], "blocked by age filter"
+            if not files:
+                return None, [], "no files found in album"
+            files = [f for f in files if not is_balb_blocked(f)]
+            files = files[: amount * 3]
+
+            sem = asyncio.Semaphore(CONCURRENCY)
+            resolved = await asyncio.gather(
+                *(resolve_bunkr_file(session, sem, f, album_url) for f in files)
+            )
+            items = []
+            for r in resolved:
+                if not r:
+                    continue
+                direct, page_url = r
+                name = media_name(direct, page_url.rsplit("/", 1)[-1])
+                if is_balb_blocked(name):
+                    continue
+                items.append((direct, page_url, media_kind(direct), name))
+                if len(items) >= amount:
+                    break
+        return title, items, None
+    except Exception as e:
+        print(f"fetch_album_items error: {e!r}", flush=True)
+        traceback.print_exc()
+        return None, [], "unexpected error"
+
+
+# ---------------- shared download / send ----------------
 
 async def download_file(session, url: str, limit: int, referer: str):
     for attempt in range(RETRIES):
@@ -503,10 +600,6 @@ async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
     for idx, (name, data, post_id) in enumerate(results, start=1):
         if files and (len(files) >= 10 or size + len(data) > limit):
             await flush()
-        # Realbooru (and boorus generally) can have multiple post IDs pointing
-        # at the same uploaded file. Two attachments with the same filename in
-        # one Discord message get the whole send rejected, so the post ID is
-        # folded into the filename to guarantee uniqueness regardless of hash.
         safe_name = f"{post_id}_{name}"
         files.append(discord.File(io.BytesIO(data), filename=safe_name))
         embed = discord.Embed(title=f"Post #{post_id}", url=post_url_fn(post_id), color=EMBED_COLOR)
@@ -544,13 +637,83 @@ async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
     return sent, too_big, failed
 
 
-async def send_balbums_cards(ctx: commands.Context, cards: list[dict], query: str,
-                             kind_label: str) -> int:
-    """balbums.st has no media - it's an album index. Each result is posted as
-    an embed linking to the Bunkr album with the album's own thumbnail."""
-    total = len(cards)
+async def send_album_media(channel, guild, items, album_title, album_url):
+    limit = file_limit_guild(guild)
+    sem = asyncio.Semaphore(CONCURRENCY)
+
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
+        async def job(item):
+            direct, page_url, kind, name = item
+            async with sem:
+                status, data = await download_file(session, direct, limit, album_url)
+            if status != "ok":
+                return None
+            return direct, page_url, kind, name, data
+        results = [x for x in await asyncio.gather(*(job(i) for i in items)) if x]
+
+    total = len(results)
+    if not total:
+        return 0
+
+    files, embeds, size = [], [], 0
     sent = 0
-    for idx, c in enumerate(cards, start=1):
+
+    async def flush():
+        nonlocal files, embeds, size
+        if files:
+            await channel.send(embeds=embeds, files=files)
+            await asyncio.sleep(1.5)
+        files, embeds, size = [], [], 0
+
+    for idx, (direct, page_url, kind, name, data) in enumerate(results, start=1):
+        safe = f"{idx}_{name}"
+        if kind == "video":
+            await flush()
+            await channel.send(
+                content=f"{album_title} • {idx}/{total}\n<{page_url}>",
+                file=discord.File(io.BytesIO(data), filename=safe),
+            )
+            sent += 1
+            await asyncio.sleep(1.5)
+        else:
+            if files and (len(files) >= 10 or size + len(data) > limit):
+                await flush()
+            files.append(discord.File(io.BytesIO(data), filename=safe))
+            embed = discord.Embed(
+                title=album_title or "Bunkr album",
+                url=page_url,
+                color=EMBED_COLOR,
+            )
+            embed.set_image(url=f"attachment://{safe}")
+            embed.set_footer(text=f"Album • {idx}/{total}")
+            embeds.append(embed)
+            size += len(data)
+            sent += 1
+
+    await flush()
+    return sent
+
+
+# ---------------- Interactive album viewer ----------------
+
+class BalbumsViewer(discord.ui.View):
+    """Click-through balbums.st browser. Shows one album card per page with
+    Prev/Next navigation and an inline 👁 button that resolves the album and
+    posts its media directly in this channel."""
+
+    def __init__(self, cards, query, kind_label, author_id):
+        super().__init__(timeout=600)
+        self.cards = cards
+        self.query = query
+        self.kind_label = kind_label
+        self.author_id = author_id
+        self.idx = 0
+        if len(cards) <= 1:
+            self.prev.disabled = True
+            self.next.disabled = True
+
+    def current_embed(self):
+        c = self.cards[self.idx]
         embed = discord.Embed(
             title=c["title"] or f"Album {c['id']}",
             url=c["url"],
@@ -559,16 +722,60 @@ async def send_balbums_cards(ctx: commands.Context, cards: list[dict], query: st
         if c.get("thumb"):
             embed.set_image(url=c["thumb"])
         embed.set_footer(
-            text=f"{query} • {c['files']} files • {idx}/{total} • {kind_label}"
+            text=(f"{self.query} • {c['files']} files • "
+                  f"{self.idx + 1}/{len(self.cards)} • {self.kind_label} • "
+                  f"👁 = view album")
         )
-        await ctx.send(embed=embed)
-        sent += 1
-        await asyncio.sleep(1.2)
-    return sent
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the person who ran the command can use these buttons.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary, emoji="◀")
+    async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.idx = (self.idx - 1) % len(self.cards)
+        await interaction.response.edit_message(embed=self.current_embed(), view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, emoji="▶")
+    async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.idx = (self.idx + 1) % len(self.cards)
+        await interaction.response.edit_message(embed=self.current_embed(), view=self)
+
+    @discord.ui.button(label="View Album", style=discord.ButtonStyle.primary, emoji="👁")
+    async def view(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(thinking=True)
+        card = self.cards[self.idx]
+        title, items, err = await fetch_album_items(card["url"], ALBUM_PREVIEW_AMOUNT)
+        if err or not items:
+            return await interaction.followup.send(
+                f"❌ Couldn't open **{card['title'] or card['id']}** ({err or 'empty'}).",
+                ephemeral=True,
+            )
+        sent = await send_album_media(
+            interaction.channel, interaction.guild, items,
+            title or card["title"] or "Bunkr album", card["url"],
+        )
+        await interaction.followup.send(
+            f"✅ Sent **{sent}** item(s) from **{title or card['title']}**. "
+            f"For more, use `L.album {card['id']} <n>`.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger, emoji="✖")
+    async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(view=None)
+        self.stop()
 
 
-async def run_image_command(ctx: commands.Context, tag: str, amount: int,
-                            fetch_fn, post_url_fn, referer: str, label: str):
+# ---------------- command runners ----------------
+
+async def run_image_command(ctx, tag, amount, fetch_fn, post_url_fn, referer, label):
     amount = max(1, min(amount, MAX_AMOUNT))
     async with ctx.typing():
         try:
@@ -592,8 +799,7 @@ async def run_image_command(ctx: commands.Context, tag: str, amount: int,
         )
 
 
-async def run_video_command(ctx: commands.Context, tag: str, amount: int,
-                            fetch_fn, post_url_fn, referer: str, label: str):
+async def run_video_command(ctx, tag, amount, fetch_fn, post_url_fn, referer, label):
     amount = max(1, min(amount, MAX_VIDEOS))
     async with ctx.typing():
         try:
@@ -618,27 +824,52 @@ async def run_video_command(ctx: commands.Context, tag: str, amount: int,
         )
 
 
-async def run_balbums_command(ctx: commands.Context, query: str, amount: int, kind: str):
+async def run_balbums_command(ctx, query, amount, kind):
     amount = max(1, min(amount, MAX_AMOUNT))
     label = "balbv" if kind == "video" else "balb"
     async with ctx.typing():
         try:
             cards, stats = await fetch_balbums(query, amount, kind)
-            if not cards:
-                return await ctx.send(f"No results ({stats['stop']}).")
-            sent = await send_balbums_cards(ctx, cards, query, label)
         except Exception as e:
             print(f"{label} error: {e!r}", flush=True)
             traceback.print_exc()
             return await ctx.send("Couldn't reach balbums.st. Try again later.")
 
-    if sent < amount:
+    if not cards:
+        return await ctx.send(f"No results ({stats['stop']}).")
+
+    view = BalbumsViewer(cards, query, label, ctx.author.id)
+    await ctx.send(embed=view.current_embed(), view=view)
+    if len(cards) < amount:
         await ctx.send(
-            f"Sent {sent} of {amount}. Stopped: {stats['stop']}. "
-            f"Scanned {stats['scanned']} over {stats['pages']} pages "
-            f"(blocked: {stats['blocked']}, skipped: {stats['skipped']})."
+            f"Only {len(cards)} of {amount} album(s) available — {stats['stop']}."
         )
 
+
+async def run_album_command(ctx, ref, amount):
+    album_url = parse_bunkr_album_ref(ref)
+    if not album_url:
+        return await ctx.send(
+            "Usage: `L.album <bunkr album url or id> [amount]`\n"
+            "Example: `L.album https://bunkr.cr/a/AbCdEf123 12`"
+        )
+
+    amount = max(1, min(amount, MAX_AMOUNT))
+
+    async with ctx.typing():
+        title, items, err = await fetch_album_items(album_url, amount)
+        if err:
+            return await ctx.send(f"❌ {err}.")
+        if not items:
+            return await ctx.send("Found the album but couldn't resolve any media.")
+        sent = await send_album_media(ctx.channel, ctx.guild, items,
+                                      title or "Bunkr album", album_url)
+
+    if sent < amount:
+        await ctx.send(f"Sent {sent} of {amount} album items.")
+
+
+# ---------------- commands ----------------
 
 @bot.event
 async def on_ready():
@@ -664,24 +895,23 @@ async def rawhtml(ctx, *, url: str):
 
 
 @bot.command(name="realb")
-async def realb(ctx: commands.Context, tag: str, amount: int = 1):
+async def realb(ctx, tag: str, amount: int = 1):
     await run_image_command(ctx, tag, amount, fetch_realbooru, realbooru_post_url,
                             REALBOORU_BASE, "realb")
 
 
 @bot.command(name="realbv")
-async def realbv(ctx: commands.Context, tag: str, amount: int = 1):
+async def realbv(ctx, tag: str, amount: int = 1):
     await run_video_command(ctx, tag, amount, fetch_realbooru, realbooru_post_url,
                             REALBOORU_BASE, "realbv")
 
 
 @bot.command(name="34")
-async def rule34(ctx: commands.Context, *args: str):
+async def rule34(ctx, *args: str):
     tags, amount, truncated = parse_tags_and_amount(args)
     if not tags:
         return await ctx.send(
-            f"Usage: `L.34 <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags). "
-            "Use underscores for multi-word tags."
+            f"Usage: `L.34 <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags)."
         )
     if truncated:
         await ctx.send(f"Max {MAX_TAGS} tags — using the first {MAX_TAGS}.")
@@ -690,12 +920,11 @@ async def rule34(ctx: commands.Context, *args: str):
 
 
 @bot.command(name="34v")
-async def rule34v(ctx: commands.Context, *args: str):
+async def rule34v(ctx, *args: str):
     tags, amount, truncated = parse_tags_and_amount(args)
     if not tags:
         return await ctx.send(
-            f"Usage: `L.34v <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags). "
-            "Use underscores for multi-word tags."
+            f"Usage: `L.34v <tag1> <tag2> ... <tagN> [amount]` (up to {MAX_TAGS} tags)."
         )
     if truncated:
         await ctx.send(f"Max {MAX_TAGS} tags — using the first {MAX_TAGS}.")
@@ -704,12 +933,13 @@ async def rule34v(ctx: commands.Context, *args: str):
 
 
 @bot.command(name="balb")
-async def balb(ctx: commands.Context, *args: str):
+async def balb(ctx, *args: str):
     tags, amount, truncated = parse_tags_and_amount(args)
     if not tags:
         return await ctx.send(
             f"Usage: `L.balb <query> [amount]` (up to {MAX_TAGS} tokens). "
-            "Returns album cards from balbums.st."
+            "Opens an interactive album viewer — use ◀ ▶ to browse, "
+            "👁 to view the album inline."
         )
     if truncated:
         await ctx.send(f"Max {MAX_TAGS} tokens — using the first {MAX_TAGS}.")
@@ -717,21 +947,27 @@ async def balb(ctx: commands.Context, *args: str):
 
 
 @bot.command(name="balbv")
-async def balbv(ctx: commands.Context, *args: str):
+async def balbv(ctx, *args: str):
     tags, amount, truncated = parse_tags_and_amount(args)
     if not tags:
         return await ctx.send(
             f"Usage: `L.balbv <query> [amount]` (up to {MAX_TAGS} tokens). "
-            "Returns top-video album cards from balbums.st."
+            "Opens an interactive album viewer — use ◀ ▶ to browse, "
+            "👁 to view the album inline."
         )
     if truncated:
         await ctx.send(f"Max {MAX_TAGS} tokens — using the first {MAX_TAGS}.")
     await run_balbums_command(ctx, " ".join(tags), amount, "video")
 
 
+@bot.command(name="album", aliases=["balbview", "balba"])
+async def album(ctx, ref: str, amount: int = 10):
+    await run_album_command(ctx, ref, amount)
+
+
 @realb.error
 @realbv.error
-async def realb_error(ctx: commands.Context, error: commands.CommandError):
+async def realb_error(ctx, error: commands.CommandError):
     if isinstance(error, commands.MissingRequiredArgument):
         await ctx.send("Usage: `L.realb <tag> <amount>` or `L.realbv <tag> <amount>`. "
                        "Use underscores for multi-word tags.")
