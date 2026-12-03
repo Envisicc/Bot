@@ -4,7 +4,7 @@ import os
 import random
 import re
 import traceback
-from urllib.parse import urljoin, urlencode
+from urllib.parse import urljoin, urlencode, urlparse
 
 import aiohttp
 import discord
@@ -125,10 +125,13 @@ def parse_tags_and_amount(args: tuple[str, ...]):
     return tokens, amount, truncated
 
 
-async def get_html(session, url: str, params: dict):
+async def get_html(session, url: str, params: dict, extra_headers: dict = None):
+    headers = dict(HEADERS)
+    if extra_headers:
+        headers.update(extra_headers)
     for attempt in range(RETRIES):
         try:
-            async with session.get(url, params=params) as r:
+            async with session.get(url, params=params, headers=headers) as r:
                 text = await r.text()
                 if r.status == 200:
                     return text
@@ -425,6 +428,16 @@ def parse_bunkr_album_page(page_html: str, album_url: str):
             seen.add(full)
             files.append(full)
 
+    if not files:
+        next_data = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', page_html, re.S)
+        if next_data:
+            for m in re.finditer(r'"(/f/[^"]+)"', next_data.group(1)):
+                href = htmllib.unescape(m.group(1))
+                full = urljoin(album_url, href)
+                if full not in seen:
+                    seen.add(full)
+                    files.append(full)
+
     return title, files
 
 
@@ -437,23 +450,20 @@ async def resolve_bunkr_file(session, sem, file_url: str, album_url: str):
     file_id = file_url.rstrip('/').split('/')[-1]
     base_url = "/".join(album_url.split("/")[:3])
     
-    async with sem:
-        # Try Bunkr File API first to bypass Cloudflare
-        api_url = f"{base_url}/api/v1/files/{file_id}"
-        api_text = await get_html(session, api_url, {})
-        if api_text:
-            try:
-                data = json.loads(api_text)
-                direct = data.get("cdnUrl") or data.get("url") or data.get("direct_url")
-                if direct:
-                    return htmllib.unescape(direct), file_url
-            except Exception:
-                pass
+    # Try Bunkr File API first
+    api_url = f"{base_url}/api/v1/files/{file_id}"
+    api_text = await get_html(session, api_url, {}, {"Referer": album_url})
+    if api_text:
+        try:
+            data = json.loads(api_text)
+            direct = data.get("cdnUrl") or data.get("url") or data.get("direct_url")
+            if direct:
+                return htmllib.unescape(direct), file_url
+        except Exception:
+            pass
 
-        # Fallback to page scrape
-        page = await get_html(session, file_url, {})
-        await asyncio.sleep(0.5)
-        
+    # Fallback to page scrape
+    page = await get_html(session, file_url, {}, {"Referer": album_url})
     if page is None:
         return None
 
@@ -510,8 +520,7 @@ async def fetch_album_items(album_url: str, amount: int):
         api_url = f"{base_url}/api/v1/albums/{album_id}"
         
         async with aiohttp.ClientSession(headers=HEADERS) as session:
-            # Try Bunkr Album API first to get full list
-            api_text = await get_html(session, api_url, {})
+            api_text = await get_html(session, api_url, {}, {"Referer": album_url})
             title = ""
             files = []
             
@@ -527,7 +536,6 @@ async def fetch_album_items(album_url: str, amount: int):
                 except Exception as e:
                     print(f"Album API parse error: {e}", flush=True)
 
-            # Fallback to HTML
             if not files:
                 page = await get_html(session, album_url, {})
                 if page is None:
@@ -540,14 +548,13 @@ async def fetch_album_items(album_url: str, amount: int):
                 return None, [], {}, "no files found in album"
                 
             files = [f for f in files if not is_balb_blocked(f)]
-            files = files[: amount * 3]
+            files = files[: amount * 2]
 
-            sem = asyncio.Semaphore(CONCURRENCY)
-            resolved = await asyncio.gather(
-                *(resolve_bunkr_file(session, sem, f, album_url) for f in files)
-            )
             items = []
-            for r in resolved:
+            for f in files:
+                if len(items) >= amount:
+                    break
+                r = await resolve_bunkr_file(session, None, f, album_url)
                 if not r:
                     continue
                 direct, page_url = r
@@ -555,10 +562,10 @@ async def fetch_album_items(album_url: str, amount: int):
                 if is_balb_blocked(name):
                     continue
                 items.append((direct, page_url, media_kind(direct), name))
-                if len(items) >= amount:
-                    break
-                
+                await asyncio.sleep(1.5) # Slow down to prevent Cloudflare ban
+            
             cookies = {c.key: c.value for c in session.cookie_jar}
+            
         return title, items, cookies, None
     except Exception as e:
         print(f"fetch_album_items error: {e!r}", flush=True)
@@ -569,10 +576,13 @@ async def fetch_album_items(album_url: str, amount: int):
 # ---------------- shared download / send ----------------
 
 async def download_file(session, url: str, limit: int, referer: str, cookies=None):
+    parsed = urlparse(referer)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    
     headers = {
         "User-Agent": HEADERS["User-Agent"],
         "Referer": referer,
-        "Origin": "https://bunkr.cr",
+        "Origin": origin,
         "Accept": "*/*",
         "Sec-Fetch-Dest": "empty",
         "Sec-Fetch-Mode": "cors",
@@ -668,17 +678,15 @@ async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
 
 async def send_album_media(channel, guild, items, album_title, album_url, cookies=None):
     limit = file_limit_guild(guild)
-    sem = asyncio.Semaphore(CONCURRENCY)
 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
-        async def job(item):
+        results = []
+        for item in items:
             direct, page_url, kind, name = item
-            async with sem:
-                status, data = await download_file(session, direct, limit, page_url, cookies)
-            if status != "ok":
-                return None
-            return direct, page_url, kind, name, data
-        results = [x for x in await asyncio.gather(*(job(i) for i in items)) if x]
+            status, data = await download_file(session, direct, limit, page_url, cookies)
+            if status == "ok":
+                results.append((direct, page_url, kind, name, data))
+            await asyncio.sleep(1.5) # Rate limit protection
 
     total = len(results)
     if not total:
