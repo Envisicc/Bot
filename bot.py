@@ -55,20 +55,31 @@ BALBUMS_BASE = "https://balbums.st/"
 BALBUMS_PER_PAGE = 100
 BALBUMS_MAX_PAGES = 60
 
-# Balbums index is open and untagged - album titles are user-set, so we have
-# to be stricter than the booru BLOCKED set here. Two layers:
-#   - substring match catches things like "preteenlover" / "lolibait"
-#   - word match catches things the substring set would be too aggressive on
+# Balbums titles are user-set and the index is open. Two filter layers:
+#
+#   1. SUBSTR - unambiguous CSAM/kiddie terms. Never legitimately appear
+#      inside an adult performer's handle, so substring matching is safe.
+#   2. WORD   - ambiguous terms that DO appear inside real names
+#      ("urbabydollxo" contains "baby", "lilyrose" contains "lil").
+#      These only fire on exact whole-token match after splitting on
+#      non-alphanumerics. So "urbabydollxo" -> one token "urbabydollxo" ->
+#      no match. "baby doll" -> ["baby", "doll"] -> match.
 BALB_BLOCKED_SUBSTR = (
     "loli", "lolicon", "shota", "shotacon",
-    "preteen", "pre-teen", "underage", "underaged",
-    "jailbait", "pedo", "pedophil",
-    "child", "toddler", "infant",
-    "lilgirl", "lilboy", "littlegirl", "littleboy",
-    "schoolgirl", "schoolboy", "tween",
-    "babygirl", "babyboy", "baby",
+    "preteen", "pre-teen",
+    "underage", "underaged",
+    "jailbait",
+    "pedo", "pedophil",
+    "toddler", "infant",
+    "childporn", "child_porn",
 )
-BALB_BLOCKED_WORD = BLOCKED | {"little", "lil", "youth", "school", "tween"}
+BALB_BLOCKED_WORD = BLOCKED | {
+    "little", "lil", "youth", "school", "tween",
+    "baby", "babygirl", "babyboy",
+    "littlegirl", "littleboy", "lilgirl", "lilboy",
+    "schoolgirl", "schoolboy",
+    "newborn", "young",
+}
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -96,9 +107,13 @@ def is_balb_blocked(text: str) -> bool:
     if not text:
         return False
     low = text.lower()
+    # Layer 1: unambiguous terms as substring.
     if any(s in low for s in BALB_BLOCKED_SUBSTR):
         return True
-    words = set(re.split(r"[\s,_/\-\.]+", low))
+    # Layer 2: ambiguous terms only as whole tokens. Split on anything
+    # non-alphanumeric so "urbabydollxo" stays one token (no match) while
+    # "baby doll" / "baby_doll" / "baby-doll" all become ["baby","doll"].
+    words = set(re.split(r"[^a-z0-9]+", low))
     return bool(words & BALB_BLOCKED_WORD)
 
 
