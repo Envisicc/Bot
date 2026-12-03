@@ -315,7 +315,7 @@ async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
     async with aiohttp.ClientSession(headers=HEADERS) as session:
         async def job(url, post_id):
             async with sem:
-                status, data = await download_file(session, url, 8_000_000, referer)
+                status, data = await download_file(session, url, limit, referer)
             if status != "ok":
                 return None
             return url.rsplit("/", 1)[-1].split("?")[0], data, post_id
