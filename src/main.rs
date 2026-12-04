@@ -94,7 +94,7 @@ async fn fetch_realbooru(client: &reqwest::Client, tag: &str, want: usize, kind:
             ("page", "post".to_string()), ("s", "list".to_string()),
             ("tags", tag.to_string()), ("pid", (page * PAGE_SIZE).to_string()),
         ];
-        
+
         let listing = match get_html(client, "https://realbooru.com/index.php", &params).await {
             Some(html) => html,
             None => break,
@@ -105,9 +105,9 @@ async fn fetch_realbooru(client: &reqwest::Client, tag: &str, want: usize, kind:
             let post_id = cap[1].to_string();
             let file_hash = cap[2].to_string();
             let tags_str = &cap[3];
-            
+
             if found.contains_key(&post_id) || is_blocked(tags_str) { continue; }
-            
+
             let is_video = tags_str.contains("webm") || tags_str.contains("mp4") || tags_str.contains("video");
             if is_video != (kind == "video") { continue; }
 
@@ -166,7 +166,7 @@ async fn fetch_rule34(client: &reqwest::Client, tag: &str, want: usize, kind: &s
             ("json", "1".to_string()), ("limit", "100".to_string()), ("pid", page.to_string()),
             ("tags", tag.to_string()), ("api_key", api_key.clone()), ("user_id", user_id.clone())
         ];
-        
+
         if let Some(text) = get_html(client, "https://api.rule34.xxx/index.php", &params).await {
             if let Ok(posts) = serde_json::from_str::<Vec<Rule34Post>>(&text) {
                 for p in posts {
@@ -193,32 +193,32 @@ async fn fetch_balbums(client: &reqwest::Client, query: &str, want: usize) -> Ve
     for page in 1..=MAX_PAGES {
         if embeds.len() >= want { break; }
         let params = vec![
-            ("search", query.to_string()), ("mode", "broad".to_string()), 
-            ("sort", "latest".to_string()), ("per", "100".to_string()), 
+            ("search", query.to_string()), ("mode", "broad".to_string()),
+            ("sort", "latest".to_string()), ("per", "100".to_string()),
             ("page", page.to_string())
         ];
-        
+
         if let Some(html) = get_html(client, "https://balbums.st/", &params).await {
             let mut page_had_new = false;
             for cap in BALB_RE.captures_iter(&html) {
                 let album_id = cap[2].to_string();
                 if seen.contains(&album_id) { continue; }
                 seen.insert(album_id.clone());
-                
+
                 let title = cap[4].to_string();
                 if is_blocked(&title) { continue; }
-                
+
                 let thumb = if cap[3].starts_with("//") { format!("https:{}", &cap[3]) } else { cap[3].to_string() };
                 let url = format!("https://bunkr.cr/a/{}", album_id);
                 let files = cap[5].to_string();
-                
+
                 let embed = CreateEmbed::new()
                     .title(&title)
                     .url(url)
                     .image(thumb)
                     .footer(CreateEmbedFooter::new(format!("{} • {} files • {}/{}", query, files, embeds.len()+1, want)))
                     .colour(EMBED_COLOR);
-                    
+
                 embeds.push(embed);
                 page_had_new = true;
                 if embeds.len() >= want { break; }
@@ -276,7 +276,7 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: Vec<(String, Str
 
     for (res, err) in results {
         if let Some(e) = err { errors.push(e); }
-        
+
         if let Some((bytes, id, url)) = res {
             if files.len() >= 10 {
                 let _ = channel_id.send_message(http, CreateMessage::new().embeds(embeds).files(files)).await;
@@ -298,15 +298,15 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: Vec<(String, Str
             sent += 1;
         }
     }
-    
+
     if !files.is_empty() {
         let _ = channel_id.send_message(http, CreateMessage::new().embeds(embeds).files(files)).await;
     }
-    
+
     if sent == 0 && !errors.is_empty() {
         let _ = channel_id.say(http, format!("Download errors:\n{}", errors.join("\n"))).await;
     }
-    
+
     sent
 }
 
@@ -347,7 +347,7 @@ impl EventHandler for Handler {
         let content = msg.content.trim();
         let mut parts = content.split_whitespace();
         let cmd = parts.next().unwrap_or("");
-        
+
         match cmd {
             "L.daily" => {
                 let data = ctx.data.read().await;
@@ -364,8 +364,8 @@ impl EventHandler for Handler {
                 drop(cooldowns);
                 run_command(&ctx.http, msg.channel_id, DAILY_TAG, 1, "realbooru", "image").await;
             }
-            "L.request" | "L.req" | "!sendnow" => { 
-                run_command(&ctx.http, msg.channel_id, DAILY_TAG, 1, "realbooru", "image").await; 
+            "L.request" | "L.req" | "!sendnow" => {
+                run_command(&ctx.http, msg.channel_id, DAILY_TAG, 1, "realbooru", "image").await;
             }
             "L.realb" => {
                 let tag = parts.next().unwrap_or("");
@@ -402,8 +402,8 @@ impl EventHandler for Handler {
             _ => {}
         }
     }
-    async fn ready(&self, ctx: Context, ready: Ready) { 
-        println!("{} is connected!", ready.user.name); 
+    async fn ready(&self, ctx: Context, ready: Ready) {
+        println!("{} is connected!", ready.user.name);
         let ctx_clone = ctx.clone();
         tokio::spawn(async move {
             auto_daily_loop(ctx_clone).await;
@@ -418,7 +418,7 @@ async fn auto_daily_loop(ctx: Context) {
         let data = ctx.data.read().await;
         let data = data.get::<ContextKey>().unwrap();
         let mut chans = data.auto_daily_channels.lock().await;
-        
+
         for (chan_id, last_sent) in chans.iter_mut() {
             if last_sent.elapsed().as_secs() >= 86400 {
                 *last_sent = Instant::now();
@@ -433,26 +433,58 @@ async fn auto_daily_loop(ctx: Context) {
     }
 }
 
+// --- Web Server ---
 async fn start_web_server() {
     let app = Router::new().route("/", get(|| async { "ok" }));
     let port = env::var("PORT").unwrap_or_else(|_| "10000".to_string());
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
+        .await
+        .expect("failed to bind PORT");
+    println!("Web server listening on 0.0.0.0:{}", port);
     axum::serve(listener, app).await.unwrap();
+}
+
+// --- Keep-alive helper: never let the process exit ---
+async fn keep_alive_forever() -> ! {
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
 }
 
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
-    let token = env::var("DISCORD_TOKEN").expect("Expected a token");
-    let intents = GatewayIntents::GUILD_MESSAGES | GatewayIntents::DIRECT_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
 
+    // 1. Start the web server FIRST so Render sees an open port immediately.
     tokio::spawn(async { start_web_server().await; });
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let mut client = Client::builder(&token, intents)
+    // 2. Read the token — if missing, keep the web server alive instead of panicking.
+    let token = match env::var("DISCORD_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => t,
+        _ => {
+            eprintln!("DISCORD_TOKEN not set — keeping web server alive, skipping Discord login.");
+            keep_alive_forever().await;
+        }
+    };
+
+    let intents = GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGES
+        | GatewayIntents::MESSAGE_CONTENT;
+
+    // 3. Build the client — if it fails, keep the web server alive instead of panicking.
+    let mut client = match Client::builder(&token, intents)
         .event_handler(Handler)
         .await
-        .expect("Err creating client");
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to create Discord client: {:?} — keeping web server alive.", e);
+            keep_alive_forever().await;
+        }
+    };
 
+    // 4. Insert shared state.
     {
         let mut data = client.data.write().await;
         data.insert::<ContextKey>(Arc::new(Data {
@@ -461,7 +493,9 @@ async fn main() {
         }));
     }
 
+    // 5. Start the Discord client — if it errors, keep the web server alive.
     if let Err(why) = client.start().await {
-        println!("Client error: {:?}", why);
+        eprintln!("Client error: {:?} — keeping web server alive.", why);
+        keep_alive_forever().await;
     }
-                    }
+                            }
