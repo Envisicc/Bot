@@ -76,7 +76,6 @@ class RealbBot(commands.Bot):
         await runner.setup()
         port = int(os.environ.get("PORT", 10000))
         await web.TCPSite(runner, "0.0.0.0", port).start()
-        self.auto_daily_task.start() # Start the auto daily background task
 
 bot = RealbBot(command_prefix="L.", intents=intents)
 
@@ -571,10 +570,6 @@ async def run_balbums_command(ctx: commands.Context, query: str, amount: int, ki
             f"(blocked: {stats['blocked']}, skipped: {stats['skipped']})."
         )
 
-@bot.event
-async def on_ready():
-    print(f"Logged in as {bot.user}", flush=True)
-
 @bot.command(name="ping")
 async def ping(ctx):
     await ctx.send("pong")
@@ -691,8 +686,15 @@ async def auto_daily_task():
             if channel:
                 auto_daily_channels[channel_id] = now
                 # Fake a Context object for run_image_command
-                ctx = await bot.get_context(await channel.send("."))
-                await ctx.message.delete() # Delete the placeholder
+                msg = await channel.send(".")
+                ctx = await bot.get_context(msg)
+                await msg.delete() # Delete the placeholder
                 await run_image_command(ctx, DAILY_TAG, 1, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "auto-daily")
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user}", flush=True)
+    if not auto_daily_task.is_running():
+        auto_daily_task.start()
 
 bot.run(os.environ["DISCORD_TOKEN"])
