@@ -125,7 +125,13 @@ async fn fetch_realbooru(client: &reqwest::Client, tag: &str, want: usize, kind:
                         let re = Regex::new(&format!(r#"((?:https?:)?/[^"\'\s<>]*?/{}\.{})"#, regex::escape(&file_hash), exts)).unwrap();
                         if let Some(cap) = re.captures(&page_html) {
                             let url = cap[1].to_string();
-                            let full_url = if url.starts_with("//") { format!("https:{}", url) } else { format!("https://realbooru.com{}", url) };
+                            let full_url = if url.starts_with("http") {
+                                url
+                            } else if url.starts_with("//") {
+                                format!("https:{}", url)
+                            } else {
+                                format!("https://realbooru.com{}", url)
+                            };
                             return Some((full_url, post_id));
                         }
                     }
@@ -225,18 +231,38 @@ async fn fetch_balbums(client: &reqwest::Client, query: &str, want: usize) -> Ve
 }
 
 async fn send_images(http: &Http, channel_id: ChannelId, posts: Vec<(String, String)>, tag: &str) -> usize {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+        .build()
+        .unwrap();
+
     let total = posts.len();
     let results = stream::iter(posts)
         .map(|(url, id)| {
             let client = client.clone();
             async move {
-                if let Ok(res) = client.get(&url).header("Referer", "https://realbooru.com/").send().await {
-                    if let Ok(bytes) = res.bytes().await {
-                        return Some((bytes.to_vec(), id, url));
+                let res = client.get(&url)
+                    .header("Referer", "https://realbooru.com/")
+                    .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+                    .header("Sec-Fetch-Dest", "image")
+                    .header("Sec-Fetch-Mode", "no-cors")
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .send().await;
+
+                match res {
+                    Ok(r) => {
+                        if r.status().is_success() {
+                            if let Ok(bytes) = r.bytes().await {
+                                return (Some((bytes.to_vec(), id, url)), None);
+                            } else {
+                                return (None, Some(format!("Failed to read bytes for post {}", id)));
+                            }
+                        } else {
+                            return (None, Some(format!("HTTP {} for post {}", r.status(), id)));
+                        }
                     }
+                    Err(e) => return (None, Some(format!("ReqError for post {}: {}", id, e))),
                 }
-                None
             }
         })
         .buffer_unordered(CONCURRENCY)
@@ -246,30 +272,41 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: Vec<(String, Str
     let mut files = Vec::new();
     let mut embeds = Vec::new();
     let mut sent = 0;
+    let mut errors = Vec::new();
 
-    for (idx, res) in results.into_iter().flatten().enumerate() {
-        if files.len() >= 10 {
-            let _ = channel_id.send_message(http, CreateMessage::new().embeds(embeds).files(files)).await;
-            files = Vec::new();
-            embeds = Vec::new();
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+    for (res, err) in results {
+        if let Some(e) = err { errors.push(e); }
+        
+        if let Some((bytes, id, url)) = res {
+            if files.len() >= 10 {
+                let _ = channel_id.send_message(http, CreateMessage::new().embeds(embeds).files(files)).await;
+                files = Vec::new();
+                embeds = Vec::new();
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+
+            let ext = url.split('?').next().unwrap_or("").split('.').last().unwrap_or("png");
+            let name = format!("{}_{}.{}", id, sent, ext);
+            files.push(CreateAttachment::bytes(bytes, name.clone()));
+            embeds.push(CreateEmbed::new()
+                .title(format!("Post #{}", id))
+                .url(format!("https://realbooru.com/index.php?page=post&s=view&id={}", id))
+                .image(format!("attachment://{}", name))
+                .footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, sent + 1, total)))
+                .colour(EMBED_COLOR)
+            );
+            sent += 1;
         }
-
-        let ext = res.2.split('.').last().unwrap_or("png");
-        let name = format!("{}_{}.{}", res.1, idx, ext);
-        files.push(CreateAttachment::bytes(res.0, name.clone()));
-        embeds.push(CreateEmbed::new()
-            .title(format!("Post #{}", res.1))
-            .url(format!("https://realbooru.com/index.php?page=post&s=view&id={}", res.1))
-            .image(format!("attachment://{}", name))
-            .footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, idx + 1, total)))
-            .colour(EMBED_COLOR)
-        );
-        sent += 1;
     }
+    
     if !files.is_empty() {
         let _ = channel_id.send_message(http, CreateMessage::new().embeds(embeds).files(files)).await;
     }
+    
+    if sent == 0 && !errors.is_empty() {
+        let _ = channel_id.say(http, format!("Download errors:\n{}", errors.join("\n"))).await;
+    }
+    
     sent
 }
 
@@ -427,4 +464,4 @@ async fn main() {
     if let Err(why) = client.start().await {
         println!("Client error: {:?}", why);
     }
-}
+                    }
