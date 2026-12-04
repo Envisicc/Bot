@@ -1,30 +1,30 @@
-# Build Stage
+# ---------- Build Stage ----------
 FROM rust:latest AS builder
 WORKDIR /usr/src/app
 
-# 1. Copy just the Cargo files
+# 1. Copy manifest files only
 COPY Cargo.toml Cargo.lock* ./
 
-# 2. Create a dummy main.rs so Cargo downloads and compiles all dependencies
-RUN mkdir src && echo "fn main() {}" > src/main.rs
+# 2. Create a dummy main so Cargo can compile deps
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs
 
-# 3. Build the dependencies (This layer gets cached by Docker)
+# 3. Build dependencies (this layer is cached)
 RUN cargo build --release
 
-# 4. Delete the dummy build so Cargo forces a rebuild of your actual code later
-RUN rm -rf src target/release/deps/realb_bot*
+# 4. Remove ONLY the dummy binary + its artifacts, keep the dep cache
+RUN rm -f target/release/realb_bot \
+    && rm -f target/release/deps/realb_bot*
 
-# 5. Now copy your actual code
+# 5. Copy the real source (overwrites the dummy main.rs)
 COPY src ./src
 
-# 6. Build the real bot (it will only compile your code, not the deps)
-RUN cargo build --release
+# 6. Force Cargo to notice the source changed, then build
+RUN touch src/main.rs && cargo build --release
 
-# Runtime Stage
+# ---------- Runtime Stage ----------
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 
-# Copy the compiled binary
 COPY --from=builder /usr/src/app/target/release/realb_bot /usr/local/bin/realb_bot
 
 ENV PORT=10000
