@@ -4,8 +4,9 @@ use regex::Regex;
 use serde::Deserialize;
 use serenity::{
     async_trait,
-    builder::{CreateAttachment, CreateEmbed, CreateMessage},
-    model::{channel::Message, gateway::Ready},
+    builder::{CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage},
+    http::Http,
+    model::{channel::Message, gateway::Ready, id::ChannelId},
     prelude::*,
 };
 use std::{
@@ -49,8 +50,8 @@ struct Data {
 }
 
 struct Handler;
-type ContextKey = Key;
 
+pub struct ContextKey;
 impl TypeMapKey for ContextKey {
     type Value = Arc<Data>;
 }
@@ -65,7 +66,8 @@ struct Rule34Post {
 
 // --- Helper Functions ---
 fn is_blocked(text: &str) -> bool {
-    let words: HashSet<&str> = text.to_lowercase().split(|c| c == ' ' || c == ',' || c == '_' || c == '/').collect();
+    let lower = text.to_lowercase();
+    let words: HashSet<&str> = lower.split(|c| c == ' ' || c == ',' || c == '_' || c == '/').collect();
     words.intersection(&BLOCKED_WORDS).next().is_some()
 }
 
@@ -209,7 +211,7 @@ async fn fetch_balbums(client: &reqwest::Client, query: &str, want: usize) -> Ve
                     .title(&title)
                     .url(url)
                     .image(thumb)
-                    .footer(serenity::builder::CreateFooter::new(format!("{} • {} files • {}/{}", query, files, embeds.len()+1, want)))
+                    .footer(CreateEmbedFooter::new(format!("{} • {} files • {}/{}", query, files, embeds.len()+1, want)))
                     .colour(EMBED_COLOR);
                     
                 embeds.push(embed);
@@ -223,8 +225,9 @@ async fn fetch_balbums(client: &reqwest::Client, query: &str, want: usize) -> Ve
     embeds
 }
 
-async fn send_images(ctx: &Context, msg: &Message, posts: Vec<(String, String)>, tag: &str) -> usize {
+async fn send_images(http: &Http, channel_id: ChannelId, posts: Vec<(String, String)>, tag: &str) -> usize {
     let client = reqwest::Client::new();
+    let total = posts.len();
     let results = stream::iter(posts)
         .map(|(url, id)| {
             let client = client.clone();
@@ -247,7 +250,7 @@ async fn send_images(ctx: &Context, msg: &Message, posts: Vec<(String, String)>,
 
     for (idx, res) in results.into_iter().flatten().enumerate() {
         if files.len() >= 10 {
-            let _ = msg.channel_id.send_message(&ctx.http, CreateMessage::new().embeds(embeds).files(files)).await;
+            let _ = channel_id.send_message(http, CreateMessage::new().embeds(embeds).files(files)).await;
             files = Vec::new();
             embeds = Vec::new();
             tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -260,24 +263,27 @@ async fn send_images(ctx: &Context, msg: &Message, posts: Vec<(String, String)>,
             .title(format!("Post #{}", res.1))
             .url(format!("https://realbooru.com/index.php?page=post&s=view&id={}", res.1))
             .image(format!("attachment://{}", name))
-            .footer(serenity::builder::CreateFooter::new(format!("{} • {}/{}", tag, idx+1, res.1)))
+            .footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, idx + 1, total)))
             .colour(EMBED_COLOR)
         );
         sent += 1;
     }
     if !files.is_empty() {
-        let _ = msg.channel_id.send_message(&ctx.http, CreateMessage::new().embeds(embeds).files(files)).await;
+        let _ = channel_id.send_message(http, CreateMessage::new().embeds(embeds).files(files)).await;
     }
     sent
 }
 
-async fn run_command(ctx: &Context, msg: &Message, tag: &str, amount: usize, source: &str, kind: &str) {
-    let _ = msg.channel_id.broadcast_typing(&ctx.http).await;
+async fn run_command(http: &Http, channel_id: ChannelId, tag: &str, amount: usize, source: &str, kind: &str) {
+    let _ = channel_id.broadcast_typing(http).await;
     let client = reqwest::Client::builder().user_agent("Mozilla/5.0").build().unwrap();
 
     if source == "balbums" {
         let embeds = fetch_balbums(&client, tag, amount).await;
-        for e in embeds { let _ = msg.channel_id.send_message(&ctx.http, CreateMessage::new().embed(e)).await; }
+        for e in embeds {
+            let _ = channel_id.send_message(http, CreateMessage::new().embed(e)).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
         return;
     }
 
@@ -287,9 +293,14 @@ async fn run_command(ctx: &Context, msg: &Message, tag: &str, amount: usize, sou
         _ => vec![],
     };
 
-    if posts.is_empty() { let _ = msg.channel_id.say(&ctx.http, "No results.").await; return; }
-    let sent = send_images(ctx, msg, posts, tag).await;
-    if sent < amount { let _ = msg.channel_id.say(&ctx.http, format!("Sent {} of {}.", sent, amount)).await; }
+    if posts.is_empty() {
+        let _ = channel_id.say(http, "No results.").await;
+        return;
+    }
+    let sent = send_images(http, channel_id, posts, tag).await;
+    if sent < amount {
+        let _ = channel_id.say(http, format!("Sent {} of {}.", sent, amount)).await;
+    }
 }
 
 // --- Serenity Event Handler ---
@@ -315,33 +326,35 @@ impl EventHandler for Handler {
                 }
                 cooldowns.insert(msg.author.id.get(), now);
                 drop(cooldowns);
-                run_command(&ctx, &msg, DAILY_TAG, 1, "realbooru", "image").await;
+                run_command(&ctx.http, msg.channel_id, DAILY_TAG, 1, "realbooru", "image").await;
             }
-            "L.request" | "L.req" | "!sendnow" => { run_command(&ctx, &msg, DAILY_TAG, 1, "realbooru", "image").await; }
+            "L.request" | "L.req" | "!sendnow" => { 
+                run_command(&ctx.http, msg.channel_id, DAILY_TAG, 1, "realbooru", "image").await; 
+            }
             "L.realb" => {
                 let tag = parts.next().unwrap_or("");
                 let amount = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-                run_command(&ctx, &msg, tag, amount, "realbooru", "image").await;
+                run_command(&ctx.http, msg.channel_id, tag, amount, "realbooru", "image").await;
             }
             "L.realbv" => {
                 let tag = parts.next().unwrap_or("");
                 let amount = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-                run_command(&ctx, &msg, tag, amount, "realbooru", "video").await;
+                run_command(&ctx.http, msg.channel_id, tag, amount, "realbooru", "video").await;
             }
             "L.34" => {
                 let tag = parts.next().unwrap_or("");
                 let amount = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-                run_command(&ctx, &msg, tag, amount, "rule34", "image").await;
+                run_command(&ctx.http, msg.channel_id, tag, amount, "rule34", "image").await;
             }
             "L.34v" => {
                 let tag = parts.next().unwrap_or("");
                 let amount = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-                run_command(&ctx, &msg, tag, amount, "rule34", "video").await;
+                run_command(&ctx.http, msg.channel_id, tag, amount, "rule34", "video").await;
             }
             "L.balb" => {
                 let tag = parts.next().unwrap_or("");
                 let amount = parts.next().and_then(|s| s.parse().ok()).unwrap_or(10);
-                run_command(&ctx, &msg, tag, amount, "balbums", "image").await;
+                run_command(&ctx.http, msg.channel_id, tag, amount, "balbums", "image").await;
             }
             "L.setdaily" => {
                 let data = ctx.data.read().await;
@@ -353,7 +366,13 @@ impl EventHandler for Handler {
             _ => {}
         }
     }
-    async fn ready(&self, _: Context, ready: Ready) { println!("{} is connected!", ready.user.name); }
+    async fn ready(&self, ctx: Context, ready: Ready) { 
+        println!("{} is connected!", ready.user.name); 
+        let ctx_clone = ctx.clone();
+        tokio::spawn(async move {
+            auto_daily_loop(ctx_clone).await;
+        });
+    }
 }
 
 // --- Background Auto-Daily Loop ---
@@ -367,13 +386,12 @@ async fn auto_daily_loop(ctx: Context) {
         for (chan_id, last_sent) in chans.iter_mut() {
             if last_sent.elapsed().as_secs() >= 86400 {
                 *last_sent = Instant::now();
-                if let Some(channel) = ctx.cache.channel(*chan_id) {
-                    if let Some(gc) = channel.guild_id {
-                        if let Some(guild_ch) = gc.to_channel(&ctx.http).await.ok().and_then(|c| c.guild()) {
-                            let _ = guild_ch.id.say(&ctx.http, "📅 **Daily Drop**:").await;
-                        }
-                    }
-                }
+                let channel_id = ChannelId::new(*chan_id);
+                let _ = channel_id.say(&ctx.http, "📅 **Daily Drop**:").await;
+                let http_clone = ctx.http.clone();
+                tokio::spawn(async move {
+                    run_command(&http_clone, channel_id, DAILY_TAG, 1, "realbooru", "image").await;
+                });
             }
         }
     }
@@ -408,18 +426,7 @@ async fn main() {
         }));
     }
 
-    let ctx = client.cache_and_http.http.clone();
-    // Note: The background task needs access to Context, which is tricky in serenity 0.12
-    // We'll just spawn a simplified task that doesn't use the full Context object to avoid lifetime hell.
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            // In a production app, you'd handle this via a proper message queue or channel.
-            // For now, we leave the auto-daily logic inside the message handler for `L.setdaily`
-        }
-    });
-
     if let Err(why) = client.start().await {
         println!("Client error: {:?}", why);
     }
-                                                          }
+}
