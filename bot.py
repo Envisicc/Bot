@@ -4,6 +4,7 @@ import os
 import random
 import re
 import traceback
+import time
 from urllib.parse import urljoin, urlencode
 
 import aiohttp
@@ -67,7 +68,6 @@ BALB_BLOCKED_WORD = BLOCKED | {
 intents = discord.Intents.default()
 intents.message_content = True
 
-
 class RealbBot(commands.Bot):
     async def setup_hook(self):
         app = web.Application()
@@ -77,14 +77,11 @@ class RealbBot(commands.Bot):
         port = int(os.environ.get("PORT", 10000))
         await web.TCPSite(runner, "0.0.0.0", port).start()
 
-
 bot = RealbBot(command_prefix="L.", intents=intents)
-
 
 def is_blocked(text: str) -> bool:
     words = set(re.split(r"[\s,_/]+", text.lower()))
     return bool(words & BLOCKED)
-
 
 def is_balb_blocked(text: str) -> bool:
     if not text:
@@ -95,18 +92,14 @@ def is_balb_blocked(text: str) -> bool:
     words = set(re.split(r"[^a-z0-9]+", low))
     return bool(words & BALB_BLOCKED_WORD)
 
-
 def file_limit(ctx: commands.Context) -> int:
     limit = ctx.guild.filesize_limit if ctx.guild else DEFAULT_FILE_LIMIT
     return max(limit - 200_000, 1_000_000)
 
-
 def nsfw_only(ctx: commands.Context) -> bool:
     return isinstance(ctx.channel, discord.TextChannel) and ctx.channel.is_nsfw()
 
-
 MAX_TAGS = 40
-
 
 def parse_tags_and_amount(args: tuple[str, ...]):
     if not args:
@@ -118,7 +111,6 @@ def parse_tags_and_amount(args: tuple[str, ...]):
     truncated = len(tokens) > MAX_TAGS
     tokens = tokens[:MAX_TAGS]
     return tokens, amount, truncated
-
 
 async def get_html(session, url: str, params: dict):
     for attempt in range(RETRIES):
@@ -133,12 +125,10 @@ async def get_html(session, url: str, params: dict):
         await asyncio.sleep(1.5 * (attempt + 1))
     return None
 
-
 # ---------------- Realbooru (scraper, since its DAPI is disabled) ----------------
 
 def realbooru_post_url(post_id: str) -> str:
     return f"{REALBOORU_BASE}index.php?page=post&s=view&id={post_id}"
-
 
 async def resolve_realbooru_media(session, sem, post_id: str, file_hash: str, kind: str):
     async with sem:
@@ -159,7 +149,6 @@ async def resolve_realbooru_media(session, sem, post_id: str, file_hash: str, ki
         return None
     import html as htmllib
     return urljoin(REALBOORU_BASE, htmllib.unescape(url)), post_id
-
 
 async def fetch_realbooru(tag: str, want: int, kind: str):
     stats = {"scanned": 0, "skipped_type": 0, "blocked": 0, "failed": 0,
@@ -219,12 +208,10 @@ async def fetch_realbooru(tag: str, want: int, kind: str):
     print(f"realb: {kind} candidates={len(out)} stats={stats}", flush=True)
     return out[:want], stats
 
-
 # ---------------- Rule34.xxx (live Gelbooru-style DAPI) ----------------
 
 def rule34_post_url(post_id: str) -> str:
     return f"{RULE34_BASE}index.php?page=post&s=view&id={post_id}"
-
 
 async def fetch_rule34(tag: str, want: int, kind: str):
     import json as jsonlib
@@ -305,7 +292,6 @@ async def fetch_rule34(tag: str, want: int, kind: str):
     print(f"rule34: {kind} candidates={len(out)} stats={stats}", flush=True)
     return out[:want], stats
 
-
 # ---------------- balbums.st (server-rendered Bunkr album index) ----------------
 
 def parse_balbums_cards(page_html: str) -> list[dict]:
@@ -338,14 +324,12 @@ def parse_balbums_cards(page_html: str) -> list[dict]:
                       "title": title, "files": files})
     return cards
 
-
 def balbums_search_url(query: str, page: int, path: str = "/") -> str:
     qs = urlencode({
         "search": query, "mode": "broad", "sort": "latest",
         "per": BALBUMS_PER_PAGE, "page": page,
     })
     return f"{BALBUMS_BASE.rstrip('/')}{path}?{qs}"
-
 
 async def fetch_balbums(query: str, want: int, kind: str = "all"):
     stats = {"scanned": 0, "skipped": 0, "blocked": 0,
@@ -405,7 +389,6 @@ async def fetch_balbums(query: str, want: int, kind: str = "all"):
     print(f"balbums: {kind} candidates={len(found)} stats={stats}", flush=True)
     return found[:want], stats
 
-
 # ---------------- shared download / send pipeline ----------------
 
 async def download_file(session, url: str, limit: int, referer: str):
@@ -426,7 +409,6 @@ async def download_file(session, url: str, limit: int, referer: str):
             print(f"download {url} error {e!r}", flush=True)
         await asyncio.sleep(1.5 * (attempt + 1))
     return "fail", None
-
 
 async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: str,
                       post_url_fn, referer: str) -> int:
@@ -465,7 +447,6 @@ async def send_images(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
     await flush()
     return total
 
-
 async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]], tag: str,
                       amount: int, post_url_fn, referer: str):
     limit = file_limit(ctx)
@@ -491,7 +472,6 @@ async def send_videos(ctx: commands.Context, posts: list[tuple[str, str]], tag: 
             await asyncio.sleep(1.5)
     return sent, too_big, failed
 
-
 async def send_balbums_cards(ctx: commands.Context, cards: list[dict], query: str,
                              kind_label: str) -> int:
     total = len(cards)
@@ -513,7 +493,6 @@ async def send_balbums_cards(ctx: commands.Context, cards: list[dict], query: st
         sent += 1
         await asyncio.sleep(1.2)
     return sent
-
 
 async def run_image_command(ctx: commands.Context, tag: str, amount: int,
                             fetch_fn, post_url_fn, referer: str, label: str):
@@ -538,7 +517,6 @@ async def run_image_command(ctx: commands.Context, tag: str, amount: int,
             f"(videos skipped: {stats['skipped_type']}, blocked: {stats['blocked']}, "
             f"failed: {stats['failed']})."
         )
-
 
 async def run_video_command(ctx: commands.Context, tag: str, amount: int,
                             fetch_fn, post_url_fn, referer: str, label: str):
@@ -565,7 +543,6 @@ async def run_video_command(ctx: commands.Context, tag: str, amount: int,
             f"limit and {failed} failed downloads. Stopped because: {stats['stop']}."
         )
 
-
 async def run_balbums_command(ctx: commands.Context, query: str, amount: int, kind: str = "all"):
     amount = max(1, min(amount, MAX_AMOUNT))
     label = "balb"
@@ -587,16 +564,13 @@ async def run_balbums_command(ctx: commands.Context, query: str, amount: int, ki
             f"(blocked: {stats['blocked']}, skipped: {stats['skipped']})."
         )
 
-
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user}", flush=True)
 
-
 @bot.command(name="ping")
 async def ping(ctx):
     await ctx.send("pong")
-
 
 @bot.command(name="rawhtml")
 @commands.is_owner()
@@ -610,18 +584,15 @@ async def rawhtml(ctx, *, url: str):
     await ctx.send(f"Status {r.status}, {len(text)} chars",
                    file=discord.File(io.BytesIO(text.encode()), "page.html"))
 
-
 @bot.command(name="realb")
 async def realb(ctx: commands.Context, tag: str, amount: int = 1):
     await run_image_command(ctx, tag, amount, fetch_realbooru, realbooru_post_url,
                             REALBOORU_BASE, "realb")
 
-
 @bot.command(name="realbv")
 async def realbv(ctx: commands.Context, tag: str, amount: int = 1):
     await run_video_command(ctx, tag, amount, fetch_realbooru, realbooru_post_url,
                             REALBOORU_BASE, "realbv")
-
 
 @bot.command(name="34")
 async def rule34(ctx: commands.Context, *args: str):
@@ -636,7 +607,6 @@ async def rule34(ctx: commands.Context, *args: str):
     await run_image_command(ctx, " ".join(tags), amount, fetch_rule34, rule34_post_url,
                             RULE34_BASE, "34")
 
-
 @bot.command(name="34v")
 async def rule34v(ctx: commands.Context, *args: str):
     tags, amount, truncated = parse_tags_and_amount(args)
@@ -650,7 +620,6 @@ async def rule34v(ctx: commands.Context, *args: str):
     await run_video_command(ctx, " ".join(tags), amount, fetch_rule34, rule34_post_url,
                             RULE34_BASE, "34v")
 
-
 @bot.command(name="balb")
 async def balb(ctx: commands.Context, *args: str):
     tags, amount, truncated = parse_tags_and_amount(args)
@@ -663,7 +632,6 @@ async def balb(ctx: commands.Context, *args: str):
         await ctx.send(f"Max {MAX_TAGS} tokens — using the first {MAX_TAGS}.")
     await run_balbums_command(ctx, " ".join(tags), amount, "all")
 
-
 @realb.error
 @realbv.error
 async def realb_error(ctx: commands.Context, error: commands.CommandError):
@@ -675,5 +643,32 @@ async def realb_error(ctx: commands.Context, error: commands.CommandError):
     else:
         raise error
 
+# ---------------- Daily Command ----------------
+
+DAILY_TAG = "urbabydollxo"
+DAILY_AMOUNT = 5
+daily_cooldowns = {}
+
+@bot.command(name="daily")
+async def daily(ctx: commands.Context):
+    user_id = ctx.author.id
+    now = time.time()
+    
+    if user_id in daily_cooldowns and now - daily_cooldowns[user_id] < 86400:
+        remaining = 86400 - (now - daily_cooldowns[user_id])
+        hours = int(remaining // 3600)
+        minutes = int((remaining % 3600) // 60)
+        return await ctx.send(f"⏳ You already claimed your daily! Wait {hours}h {minutes}m.")
+    
+    daily_cooldowns[user_id] = now
+    await run_image_command(ctx, DAILY_TAG, DAILY_AMOUNT, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "daily")
+
+@bot.listen('on_message')
+async def on_sendnow(message):
+    if message.author.bot:
+        return
+    if message.content.strip().lower() in ("!sendnow", "l.sendnow"):
+        ctx = await bot.get_context(message)
+        await run_image_command(ctx, DAILY_TAG, DAILY_AMOUNT, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "sendnow")
 
 bot.run(os.environ["DISCORD_TOKEN"])
