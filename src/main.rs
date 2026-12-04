@@ -43,8 +43,7 @@ static BLOCKED_WORDS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
 });
 
 // --- Structs ---
-struct Data {
-    http: reqwest::Client,
+pub struct Data {
     daily_cooldowns: Mutex<HashMap<u64, Instant>>,
     auto_daily_channels: Mutex<HashMap<u64, Instant>>,
 }
@@ -420,7 +419,6 @@ async fn main() {
     {
         let mut data = client.data.write().await;
         data.insert::<ContextKey>(Arc::new(Data {
-            http: reqwest::Client::new(),
             daily_cooldowns: Mutex::new(HashMap::new()),
             auto_daily_channels: Mutex::new(HashMap::new()),
         }));
