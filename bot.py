@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlencode
 import aiohttp
 import discord
 from aiohttp import web
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 MAX_AMOUNT = 200
 MAX_VIDEOS = 50
@@ -76,8 +76,15 @@ class RealbBot(commands.Bot):
         await runner.setup()
         port = int(os.environ.get("PORT", 10000))
         await web.TCPSite(runner, "0.0.0.0", port).start()
+        self.auto_daily_task.start() # Start the auto daily background task
 
 bot = RealbBot(command_prefix="L.", intents=intents)
+
+# Global variables for daily
+DAILY_TAG = "urbabydollxo"
+DAILY_AMOUNT = 1
+daily_cooldowns = {}
+auto_daily_channels = {} # { channel_id: last_timestamp }
 
 def is_blocked(text: str) -> bool:
     words = set(re.split(r"[\s,_/]+", text.lower()))
@@ -643,11 +650,7 @@ async def realb_error(ctx: commands.Context, error: commands.CommandError):
     else:
         raise error
 
-# ---------------- Daily Command ----------------
-
-DAILY_TAG = "urbabydollxo"
-DAILY_AMOUNT = 5
-daily_cooldowns = {}
+# ---------------- Daily & Auto-Daily Setup ----------------
 
 @bot.command(name="daily")
 async def daily(ctx: commands.Context):
@@ -661,7 +664,14 @@ async def daily(ctx: commands.Context):
         return await ctx.send(f"⏳ You already claimed your daily! Wait {hours}h {minutes}m.")
     
     daily_cooldowns[user_id] = now
-    await run_image_command(ctx, DAILY_TAG, DAILY_AMOUNT, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "daily")
+    # Requests exactly 1 image
+    await run_image_command(ctx, DAILY_TAG, 1, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "daily")
+
+@bot.command(name="setdaily")
+@commands.has_permissions(administrator=True)
+async def setdaily(ctx: commands.Context):
+    auto_daily_channels[ctx.channel.id] = 0 # Initialize with 0 so it sends immediately next check
+    await ctx.send(f"✅ Auto-Daily enabled in this channel. It will send 1 image every 24 hours.")
 
 @bot.listen('on_message')
 async def on_sendnow(message):
@@ -669,6 +679,20 @@ async def on_sendnow(message):
         return
     if message.content.strip().lower() in ("!sendnow", "l.sendnow"):
         ctx = await bot.get_context(message)
-        await run_image_command(ctx, DAILY_TAG, DAILY_AMOUNT, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "sendnow")
+        # Bypasses cooldown but still only sends 1 image
+        await run_image_command(ctx, DAILY_TAG, 1, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "sendnow")
+
+@tasks.loop(minutes=1)
+async def auto_daily_task():
+    now = time.time()
+    for channel_id, last_sent in list(auto_daily_channels.items()):
+        if now - last_sent >= 86400:
+            channel = bot.get_channel(channel_id)
+            if channel:
+                auto_daily_channels[channel_id] = now
+                # Fake a Context object for run_image_command
+                ctx = await bot.get_context(await channel.send("."))
+                await ctx.message.delete() # Delete the placeholder
+                await run_image_command(ctx, DAILY_TAG, 1, fetch_realbooru, realbooru_post_url, REALBOORU_BASE, "auto-daily")
 
 bot.run(os.environ["DISCORD_TOKEN"])
