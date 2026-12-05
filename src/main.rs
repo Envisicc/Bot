@@ -37,12 +37,11 @@ const IMG_TTL: Duration = Duration::from_secs(1800);
 const POST_CACHE_CAP: usize = 4096;
 const IMG_CACHE_CAP: usize = 512;
 
-// Increased timeouts for Balbums to prevent early failure
 const BALB_PAGE_TIMEOUT: Duration = Duration::from_secs(8);
 const BALB_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
 
 // ---------------------------------------------------------------------------
-// Regexes (UPDATED TO SUPPORT SINGLE AND DOUBLE QUOTES)
+// Regexes
 // ---------------------------------------------------------------------------
 static THUMB_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"<a id="p(\d+)"[^>]*><img src="[^"]*/thumbnails/[^"]*/[^"]*/thumbnail_(\w+)\.\w+" title="([^"]*)""#).unwrap()
@@ -159,7 +158,6 @@ fn is_blocked(text: &str) -> bool {
          .any(|w| BLOCKED_WORDS.contains(w))
 }
 
-// ADDED LOGGING FOR FAILED HTTP REQUESTS
 #[inline]
 async fn get_html(url: &str, params: &[(&str, String)]) -> Option<String> {
     for attempt in 0..RETRIES {
@@ -296,7 +294,7 @@ async fn fetch_rule34(tag: &str, want: usize, kind: &str) -> PostList {
 }
 
 // ---------------------------------------------------------------------------
-// balbums (HARDENED + LOGGING + UTF-8 PANIC FIX)
+// balbums
 // ---------------------------------------------------------------------------
 async fn fetch_balbums(query: &str, want: usize) -> (Vec<CreateEmbed>, Option<String>) {
     if is_blocked(query) { return (vec![], Some("Query blocked.".into())); }
@@ -376,7 +374,6 @@ async fn fetch_balbums(query: &str, want: usize) -> (Vec<CreateEmbed>, Option<St
                     let album_id = link[1].to_string();
                     if !seen.insert(album_id.clone()) { continue; }
 
-                    // FIX: Safely slice the HTML to prevent UTF-8 panics
                     let start = m.start().saturating_sub(2000);
                     let end = (m.end() + 2000).min(html.len());
                     let window = html.get(start..end).unwrap_or("");
@@ -516,7 +513,6 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 // ---------------------------------------------------------------------------
 async fn run_command(http: &Http, channel_id: ChannelId, tag: &str, amount: usize, source: &str, kind: &str) {
     if source == "balbums" {
-        // Send ack using reply to guarantee it pings and shows up
         let ack = channel_id.say(http, format!("🔍 Searching balbums for `{}`…", tag)).await;
         
         if let Err(e) = &ack {
@@ -545,6 +541,7 @@ async fn run_command(http: &Http, channel_id: ChannelId, tag: &str, amount: usiz
                     break;
                 }
             }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         if sent < amount {
             let _ = channel_id.say(http, format!("Sent {} of {}.", sent, amount)).await;
@@ -619,9 +616,25 @@ impl EventHandler for Handler {
                 run_command(&ctx.http, msg.channel_id, tag, amount, "rule34", "video").await;
             }
             "L.balb" => {
-                let tag = parts.next().unwrap_or("");
-                let amount = parts.next().and_then(|s| s.parse().ok()).unwrap_or(10);
-                run_command(&ctx.http, msg.channel_id, tag, amount, "balbums", "image").await;
+                let args: Vec<&str> = parts.collect();
+                if args.is_empty() {
+                    let _ = msg.reply(&ctx.http, "⚠️ Usage: `L.balb <tags> [amount]`").await;
+                    return;
+                }
+
+                let mut amount = 1;
+                let mut tag_parts = args.clone();
+
+                // If there are multiple words, check if the LAST word is a number
+                if args.len() > 1 {
+                    if let Ok(amt) = args.last().unwrap().parse::<usize>() {
+                        amount = amt;
+                        tag_parts.pop(); // Remove the amount from the tags array
+                    }
+                }
+
+                let tag = tag_parts.join(" ");
+                run_command(&ctx.http, msg.channel_id, &tag, amount, "balbums", "image").await;
             }
             "L.setdaily" => {
                 let read = ctx.data.read().await;
@@ -719,4 +732,4 @@ async fn main() {
         eprintln!("client error: {:?}", e);
         keep_alive_forever().await;
     }
-    }
+                }
