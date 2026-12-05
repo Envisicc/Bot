@@ -32,28 +32,30 @@ const RETRIES: usize = 2;
 const EMBED_COLOR: u32 = 0x9B59B6;
 const DAILY_TAG: &str = "urbabydollxo";
 
-const POST_TTL: Duration = Duration::from_secs(120);   // 2 min: scraped post lists
-const IMG_TTL: Duration = Duration::from_secs(1800);   // 30 min: downloaded bytes
+const POST_TTL: Duration = Duration::from_secs(120);
+const IMG_TTL: Duration = Duration::from_secs(1800);
 const POST_CACHE_CAP: usize = 4096;
 const IMG_CACHE_CAP: usize = 512;
 
+// Increased timeouts for Balbums to prevent early failure
+const BALB_PAGE_TIMEOUT: Duration = Duration::from_secs(8);
+const BALB_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
+
 // ---------------------------------------------------------------------------
-// Pre-compiled regexes
+// Regexes (UPDATED TO SUPPORT SINGLE AND DOUBLE QUOTES)
 // ---------------------------------------------------------------------------
 static THUMB_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"<a id="p(\d+)"[^>]*><img src="[^"]*/thumbnails/[^"]*/[^"]*/thumbnail_(\w+)\.\w+" title="([^"]*)""#).unwrap()
 });
 
-// Strict balbums matcher (kept for when the site layout is the "classic" one)
 static BALB_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"<a href="https://bunkr\.([^"]+)/a/([^"]+)".*?<img[^>]+src="([^"]+)".*?(?:<h3[^>]*>(.*?)</h3>).*?>(\d+)\s+files?<"#).unwrap()
+    Regex::new(r#"<a href=["']https://bunkr\.([^"']+)/a/([^"']+)["'].*?<img[^>]+src=["']([^"']+)["'].*?(?:<h3[^>]*>(.*?)</h3>).*?>(\d+)\s+files?<"#).unwrap()
 });
 
-// Loose fallbacks used when the strict matcher fails
 static BALB_LINK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"href="(?:https?:)?//bunkr\.[a-z.]+/a/([A-Za-z0-9]+)""#).unwrap());
+    Lazy::new(|| Regex::new(r#"href=["'](?:https?:)?//bunkr\.[a-z.]+/a/([A-Za-z0-9]+)["']"#).unwrap());
 static IMG_SRC_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"<img[^>]+src="([^"]+)""#).unwrap());
+    Lazy::new(|| Regex::new(r#"<img[^>]+src=["']([^"']+)["']"#).unwrap());
 static TITLE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?s)<h[23][^>]*>(.*?)</h[23]>"#).unwrap());
 static FILES_RE: Lazy<Regex> =
@@ -69,7 +71,7 @@ static BLOCKED_WORDS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
 });
 
 // ---------------------------------------------------------------------------
-// Shared HTTP client — one warm pool for everything
+// Shared HTTP client
 // ---------------------------------------------------------------------------
 static HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
@@ -85,22 +87,18 @@ static HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
 // ---------------------------------------------------------------------------
 // Caches
 // ---------------------------------------------------------------------------
-type PostList = Vec<(String, String)>; // (url, id)
+type PostList = Vec<(String, String)>;
 
-struct PostCache {
-    map: DashMap<String, (PostList, Instant)>,
-}
+struct PostCache { map: DashMap<String, (PostList, Instant)> }
 
 impl PostCache {
     fn new() -> Self { Self { map: DashMap::new() } }
-
     fn get(&self, key: &str) -> Option<PostList> {
         if let Some(e) = self.map.get(key) {
             if e.1.elapsed() < POST_TTL { return Some(e.0.clone()); }
         }
         None
     }
-
     fn put(&self, key: String, posts: PostList) {
         if self.map.len() >= POST_CACHE_CAP {
             let victims: Vec<_> = self.map.iter().take(POST_CACHE_CAP / 8).map(|e| e.key().clone()).collect();
@@ -112,9 +110,7 @@ impl PostCache {
 
 static POST_CACHE: Lazy<PostCache> = Lazy::new(PostCache::new);
 
-struct ByteCache {
-    inner: Mutex<LruCache<String, (Bytes, Instant)>>,
-}
+struct ByteCache { inner: Mutex<LruCache<String, (Bytes, Instant)>> }
 
 impl ByteCache {
     fn new(cap: usize) -> Self {
@@ -159,17 +155,25 @@ struct Rule34Post {
 // ---------------------------------------------------------------------------
 fn is_blocked(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower
-        .split(|c| c == ' ' || c == ',' || c == '_' || c == '/')
-        .any(|w| BLOCKED_WORDS.contains(w))
+    lower.split(|c| c == ' ' || c == ',' || c == '_' || c == '/')
+         .any(|w| BLOCKED_WORDS.contains(w))
 }
 
+// ADDED LOGGING FOR FAILED HTTP REQUESTS
 #[inline]
 async fn get_html(url: &str, params: &[(&str, String)]) -> Option<String> {
     for attempt in 0..RETRIES {
-        if let Ok(res) = HTTP.get(url).query(params).send().await {
-            if res.status().is_success() {
-                if let Ok(t) = res.text().await { return Some(t); }
+        match HTTP.get(url).query(params).send().await {
+            Ok(res) => {
+                let status = res.status();
+                if status.is_success() {
+                    if let Ok(t) = res.text().await { return Some(t); }
+                } else {
+                    println!("[HTTP] Request to {} failed with status {}", url, status);
+                }
+            }
+            Err(e) => {
+                println!("[HTTP] Network error on {}: {}", url, e);
             }
         }
         if attempt + 1 < RETRIES {
@@ -180,7 +184,7 @@ async fn get_html(url: &str, params: &[(&str, String)]) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// realbooru scraper
+// realbooru
 // ---------------------------------------------------------------------------
 async fn fetch_realbooru(tag: &str, want: usize, kind: &str) -> PostList {
     if is_blocked(tag) { return vec![]; }
@@ -190,7 +194,6 @@ async fn fetch_realbooru(tag: &str, want: usize, kind: &str) -> PostList {
     }
 
     let mut found: HashMap<String, String> = HashMap::new();
-
     for page in 0..MAX_PAGES {
         if found.len() >= want { break; }
         let params = vec![
@@ -249,7 +252,7 @@ async fn fetch_realbooru(tag: &str, want: usize, kind: &str) -> PostList {
 }
 
 // ---------------------------------------------------------------------------
-// rule34 scraper
+// rule34
 // ---------------------------------------------------------------------------
 async fn fetch_rule34(tag: &str, want: usize, kind: &str) -> PostList {
     if is_blocked(tag) { return vec![]; }
@@ -293,125 +296,164 @@ async fn fetch_rule34(tag: &str, want: usize, kind: &str) -> PostList {
 }
 
 // ---------------------------------------------------------------------------
-// balbums scraper — resilient, returns (embeds, diagnostic)
+// balbums (HARDENED + LOGGING + UTF-8 PANIC FIX)
 // ---------------------------------------------------------------------------
 async fn fetch_balbums(query: &str, want: usize) -> (Vec<CreateEmbed>, Option<String>) {
     if is_blocked(query) { return (vec![], Some("Query blocked.".into())); }
 
-    let mut embeds = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut last_error: Option<String> = None;
-    let mut any_page_ok = false;
-    let mut first_page_len = 0usize;
-    let mut strict_hits_total = 0usize;
+    let inner = async {
+        let mut embeds = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut last_error: Option<String> = None;
+        let mut any_page_ok = false;
+        let mut first_page_len = 0usize;
+        let mut strict_hits_total = 0usize;
 
-    for page in 1..=MAX_PAGES {
-        if embeds.len() >= want { break; }
-        let params = vec![
-            ("search", query.to_string()), ("mode", "broad".to_string()),
-            ("sort", "latest".to_string()), ("per", "100".to_string()),
-            ("page", page.to_string()),
-        ];
+        for page in 1..=MAX_PAGES {
+            if embeds.len() >= want { break; }
 
-        let html = match get_html("https://balbums.st/", &params).await {
-            Some(h) => h,
-            None => {
-                last_error = Some(format!("page {} returned no HTML (blocked / timeout / 403)", page));
+            println!("[BALB] Fetching page {} for '{}'", page, query);
+
+            let params = vec![
+                ("search", query.to_string()), ("mode", "broad".to_string()),
+                ("sort", "latest".to_string()), ("per", "100".to_string()),
+                ("page", page.to_string()),
+            ];
+
+            let html = match tokio::time::timeout(
+                BALB_PAGE_TIMEOUT,
+                get_html("https://balbums.st/", &params),
+            ).await {
+                Ok(Some(h)) => h,
+                Ok(None) => {
+                    last_error = Some(format!("page {} returned no HTML (blocked/403/Cloudflare)", page));
+                    break;
+                }
+                Err(_) => {
+                    last_error = Some(format!("page {} timed out after {:?}", page, BALB_PAGE_TIMEOUT));
+                    break;
+                }
+            };
+            
+            any_page_ok = true;
+            if page == 1 { first_page_len = html.len(); }
+            println!("[BALB] Page {} downloaded ({} bytes)", page, html.len());
+
+            if page == 1 && (html.len() < 2000 || html.to_lowercase().contains("just a moment")) {
+                last_error = Some(format!(
+                    "balbums.st returned a challenge/blocked page ({} bytes). Cloudflare is blocking Render.",
+                    html.len()
+                ));
                 break;
             }
-        };
-        any_page_ok = true;
-        if page == 1 { first_page_len = html.len(); }
 
-        // ---- Strict matcher ----
-        let mut strict_hits = 0usize;
-        for cap in BALB_RE.captures_iter(&html) {
-            strict_hits += 1;
-            let album_id = cap[2].to_string();
-            if !seen.insert(album_id.clone()) { continue; }
-            let title = cap[4].to_string();
-            if is_blocked(&title) { continue; }
-            let thumb = if cap[3].starts_with("//") { format!("https:{}", &cap[3]) } else { cap[3].to_string() };
-            embeds.push(CreateEmbed::new()
-                .title(&title)
-                .url(format!("https://bunkr.cr/a/{}", album_id))
-                .image(thumb)
-                .footer(CreateEmbedFooter::new(format!(
-                    "{} • {} files • {}/{}", query, &cap[5], embeds.len() + 1, want)))
-                .colour(EMBED_COLOR));
-            if embeds.len() >= want { break; }
-        }
-        strict_hits_total += strict_hits;
-
-        // ---- Loose fallback if strict found nothing on this page ----
-        if strict_hits == 0 {
-            for link in BALB_LINK_RE.captures_iter(&html) {
-                let m = link.get(0).unwrap();
-                let album_id = link[1].to_string();
+            // Strict pass
+            let mut strict_hits = 0usize;
+            for cap in BALB_RE.captures_iter(&html) {
+                strict_hits += 1;
+                let album_id = cap[2].to_string();
                 if !seen.insert(album_id.clone()) { continue; }
-
-                let start = m.start().saturating_sub(2000);
-                let end = (m.end() + 2000).min(html.len());
-                let window = &html[start..end];
-
-                let thumb = IMG_SRC_RE.captures(window)
-                    .map(|c| {
-                        let s = &c[1];
-                        if s.starts_with("//") { format!("https:{}", s) }
-                        else if s.starts_with('/') { format!("https://balbums.st{}", s) }
-                        else { s.to_string() }
-                    })
-                    .unwrap_or_default();
-
-                let title = TITLE_RE.captures(window)
-                    .map(|c| STRIP_TAGS_RE.replace_all(&c[1], "").trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("album {}", album_id));
-
+                let title = cap[4].to_string();
                 if is_blocked(&title) { continue; }
-
-                let files = FILES_RE.captures(window)
-                    .map(|c| c[1].to_string())
-                    .unwrap_or_else(|| "?".to_string());
-
-                let mut e = CreateEmbed::new()
+                let thumb = if cap[3].starts_with("//") { format!("https:{}", &cap[3]) } else { cap[3].to_string() };
+                embeds.push(CreateEmbed::new()
                     .title(&title)
                     .url(format!("https://bunkr.cr/a/{}", album_id))
+                    .image(thumb)
                     .footer(CreateEmbedFooter::new(format!(
-                        "{} • {} files • {}/{}", query, files, embeds.len() + 1, want)))
-                    .colour(EMBED_COLOR);
-                if !thumb.is_empty() { e = e.image(thumb); }
-                embeds.push(e);
+                        "{} • {} files • {}/{}", query, &cap[5], embeds.len() + 1, want)))
+                    .colour(EMBED_COLOR));
                 if embeds.len() >= want { break; }
             }
+            strict_hits_total += strict_hits;
+            println!("[BALB] Page {} strict matches: {}", page, strict_hits);
+
+            // Loose fallback
+            let mut loose_added = 0usize;
+            if strict_hits == 0 {
+                for link in BALB_LINK_RE.captures_iter(&html) {
+                    let m = link.get(0).unwrap();
+                    let album_id = link[1].to_string();
+                    if !seen.insert(album_id.clone()) { continue; }
+
+                    // FIX: Safely slice the HTML to prevent UTF-8 panics
+                    let start = m.start().saturating_sub(2000);
+                    let end = (m.end() + 2000).min(html.len());
+                    let window = html.get(start..end).unwrap_or("");
+
+                    let thumb = IMG_SRC_RE.captures(window)
+                        .map(|c| {
+                            let s = &c[1];
+                            if s.starts_with("//") { format!("https:{}", s) }
+                            else if s.starts_with('/') { format!("https://balbums.st{}", s) }
+                            else { s.to_string() }
+                        })
+                        .unwrap_or_default();
+
+                    let title = TITLE_RE.captures(window)
+                        .map(|c| STRIP_TAGS_RE.replace_all(&c[1], "").trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("album {}", album_id));
+
+                    if is_blocked(&title) { continue; }
+
+                    let files = FILES_RE.captures(window)
+                        .map(|c| c[1].to_string())
+                        .unwrap_or_else(|| "?".to_string());
+
+                    let mut e = CreateEmbed::new()
+                        .title(&title)
+                        .url(format!("https://bunkr.cr/a/{}", album_id))
+                        .footer(CreateEmbedFooter::new(format!(
+                            "{} • {} files • {}/{}", query, files, embeds.len() + 1, want)))
+                        .colour(EMBED_COLOR);
+                    if !thumb.is_empty() { e = e.image(thumb); }
+                    embeds.push(e);
+                    loose_added += 1;
+                    if embeds.len() >= want { break; }
+                }
+                println!("[BALB] Page {} loose matches: {}", page, loose_added);
+            }
+
+            if strict_hits == 0 && loose_added == 0 {
+                println!("[BALB] No matches found on page {}. Stopping.", page);
+                break;
+            }
+            if embeds.len() >= want { break; }
         }
 
-        // No new results on a page beyond the first → stop paging
-        if strict_hits == 0 && embeds.is_empty() && page > 1 { break; }
+        let diag = if embeds.is_empty() {
+            Some(if !any_page_ok {
+                format!("Could not reach balbums.st — {}", last_error.unwrap_or_else(|| "unknown".into()))
+            } else {
+                format!(
+                    "Reached balbums.st ({} bytes, strict: {}) but extracted 0 albums for `{}`. Site layout changed or no results.",
+                    first_page_len, strict_hits_total, query
+                )
+            })
+        } else { None };
+
+        (embeds, diag)
+    };
+
+    match tokio::time::timeout(BALB_TOTAL_TIMEOUT, inner).await {
+        Ok(res) => res,
+        Err(_) => {
+            println!("[BALB] Total timeout of {:?} reached!", BALB_TOTAL_TIMEOUT);
+            (vec![], Some(format!(
+                "balbums fetch timed out after {:?}.", BALB_TOTAL_TIMEOUT
+            )))
+        }
     }
-
-    let diag = if embeds.is_empty() {
-        Some(if !any_page_ok {
-            format!("Could not reach balbums.st — {}", last_error.unwrap_or_default())
-        } else {
-            format!(
-                "Reached balbums.st (page 1 HTML {} bytes, strict matches {}) but extracted 0 albums for `{}`. Site layout probably changed.",
-                first_page_len, strict_hits_total, query
-            )
-        })
-    } else { None };
-
-    (embeds, diag)
 }
 
 // ---------------------------------------------------------------------------
-// Download-and-upload pipeline (streaming, batch-as-ready)
+// Download → upload pipeline
 // ---------------------------------------------------------------------------
 async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &str) -> usize {
     let total = posts.len();
     let mut sent = 0usize;
     let mut errors: Vec<String> = Vec::new();
-
     let mut files: Vec<CreateAttachment> = Vec::new();
     let mut embeds: Vec<CreateEmbed> = Vec::new();
 
@@ -474,11 +516,22 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 // ---------------------------------------------------------------------------
 async fn run_command(http: &Http, channel_id: ChannelId, tag: &str, amount: usize, source: &str, kind: &str) {
     if source == "balbums" {
+        // Send ack using reply to guarantee it pings and shows up
+        let ack = channel_id.say(http, format!("🔍 Searching balbums for `{}`…", tag)).await;
+        
+        if let Err(e) = &ack {
+            println!("[ERROR] Failed to send ACK: {:?}", e);
+        }
+
         let (embeds, diag) = fetch_balbums(tag, amount).await;
+
+        if let Ok(m) = ack {
+            let _ = m.delete(http).await;
+        }
 
         if embeds.is_empty() {
             let msg = diag.unwrap_or_else(|| format!("No balbums results for `{}`.", tag));
-            let _ = channel_id.say(http, msg).await;
+            let _ = channel_id.say(http, format!("⚠️ {}", msg)).await;
             return;
         }
 
@@ -487,6 +540,7 @@ async fn run_command(http: &Http, channel_id: ChannelId, tag: &str, amount: usiz
             match channel_id.send_message(http, CreateMessage::new().embed(e)).await {
                 Ok(_) => sent += 1,
                 Err(err) => {
+                    println!("[ERROR] Failed to send embed: {}", err);
                     let _ = channel_id.say(http, format!("Send failed: {}", err)).await;
                     break;
                 }
@@ -583,7 +637,6 @@ impl EventHandler for Handler {
 
     async fn ready(&self, ctx: Context, ready: Ready) {
         println!("{} is connected!", ready.user.name);
-        // Pre-warm TLS so the first command has zero handshake cost.
         tokio::spawn(async {
             let _ = HTTP.get("https://realbooru.com/").send().await;
             let _ = HTTP.get("https://api.rule34.xxx/").send().await;
@@ -618,7 +671,7 @@ async fn auto_daily_loop(ctx: Context) {
 }
 
 // ---------------------------------------------------------------------------
-// Web server (Render health check)
+// Web server
 // ---------------------------------------------------------------------------
 async fn start_web_server() {
     let app = Router::new().route("/", get(|| async { "ok" }));
@@ -642,10 +695,7 @@ async fn main() {
 
     let token = match env::var("DISCORD_TOKEN") {
         Ok(t) if !t.trim().is_empty() => t,
-        _ => {
-            eprintln!("DISCORD_TOKEN missing — web-only mode.");
-            keep_alive_forever().await;
-        }
+        _ => { eprintln!("DISCORD_TOKEN missing — web-only mode."); keep_alive_forever().await; }
     };
 
     let intents = GatewayIntents::GUILD_MESSAGES
@@ -669,4 +719,4 @@ async fn main() {
         eprintln!("client error: {:?}", e);
         keep_alive_forever().await;
     }
-                        }
+    }
