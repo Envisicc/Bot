@@ -3,7 +3,6 @@ use axum::{
     Router, Json,
     extract::Multipart,
     http::{StatusCode, HeaderMap},
-    response::Html,
 };
 use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
@@ -28,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+use tower_http::services::{ServeDir, ServeFile};
 
 // ---------------------------------------------------------------------------
 // BOT TUNING & CONSTANTS
@@ -481,10 +481,6 @@ fn check_auth(headers: &HeaderMap) -> bool {
     false
 }
 
-async fn serve_dashboard() -> Html<&'static str> {
-    Html(include_str!("../public/index.html"))
-}
-
 async fn get_code(headers: HeaderMap) -> Result<Json<serde_json::Value>, StatusCode> {
     if !check_auth(&headers) { return Err(StatusCode::UNAUTHORIZED); }
     let token = env::var("GITHUB_TOKEN").unwrap_or_default();
@@ -546,10 +542,13 @@ async fn update_profile(headers: HeaderMap, mut multipart: Multipart) -> Result<
 }
 
 async fn start_web_server() {
+    let serve_dir = ServeDir::new("public")
+        .not_found_service(ServeFile::new("public/index.html"));
+
     let app = Router::new()
-        .route("/", get(serve_dashboard))
         .route("/api/code", get(get_code).post(push_code))
-        .route("/api/profile", post(update_profile));
+        .route("/api/profile", post(update_profile))
+        .fallback_service(serve_dir);
 
     let port = env::var("PORT").unwrap_or_else(|_| "10000".to_string());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await.expect("failed to bind PORT");
@@ -589,4 +588,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-                                                                      }
+    }
