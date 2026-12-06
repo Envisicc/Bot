@@ -1,0 +1,11 @@
+# 1. Force Linguist to detect EVERY file as code
+* linguist-detectable=true
+
+# 2. Force Linguist to ignore its default "vendored" rules (like ignoring minified JS or libraries in node_modules)
+* linguist-vendored=false
+
+# 3. Force Linguist to ignore its default "generated" rules (like ignoring lockfiles or compiled code)
+* linguist-generated=false
+
+# 4. Force Linguist to ignore its default "documentation" rules (like ignoring .md files)
+* linguist-documentation=false
