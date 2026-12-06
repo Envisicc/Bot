@@ -22,3 +22,4 @@ bytes = "1"
 dashmap = "6"
 lru = "0.12"
 base64 = "0.22"
+tower-http = { version = "0.5", features = ["fs"] }
