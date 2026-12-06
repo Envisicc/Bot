@@ -1,11 +1,14 @@
-# 1. Force Linguist to detect EVERY file as code
-* linguist-detectable=true
+# 1. Force GitHub to look inside the "public" folder
+# (Linguist often ignores folders named public, dist, or build by default)
+public/** linguist-detectable=true
+public/** linguist-vendored=false
+public/** linguist-generated=false
 
-# 2. Force Linguist to ignore its default "vendored" rules (like ignoring minified JS or libraries in node_modules)
-* linguist-vendored=false
+# 2. Explicitly define the web languages
+*.html linguist-detectable=true linguist-language=HTML
+*.css linguist-detectable=true linguist-language=CSS
+*.js linguist-detectable=true linguist-language=JavaScript
 
-# 3. Force Linguist to ignore its default "generated" rules (like ignoring lockfiles or compiled code)
-* linguist-generated=false
-
-# 4. Force Linguist to ignore its default "documentation" rules (like ignoring .md files)
-* linguist-documentation=false
+# 3. Keep your backend accurate
+*.rs linguist-detectable=true linguist-language=Rust
+Dockerfile linguist-detectable=true linguist-language=Dockerfile
