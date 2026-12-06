@@ -15,8 +15,9 @@ RUN cargo build --release
 RUN rm -f target/release/realb_bot \
     && rm -f target/release/deps/realb_bot*
 
-# 5. Copy the real source (overwrites the dummy main.rs)
+# 5. Copy the real source AND the public folder
 COPY src ./src
+COPY public ./public
 
 # 6. Force Cargo to notice the source changed, then build
 RUN touch src/main.rs && cargo build --release
