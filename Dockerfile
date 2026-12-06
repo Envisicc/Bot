@@ -26,7 +26,15 @@ RUN touch src/main.rs && cargo build --release
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 
+# Set the working directory for the final container
+WORKDIR /app
+
+# Copy the compiled binary
 COPY --from=builder /usr/src/app/target/release/realb_bot /usr/local/bin/realb_bot
+
+# 👇 THIS IS THE MISSING LINE 👇
+# Copy the public folder so Axum's ServeDir can find it
+COPY --from=builder /usr/src/app/public ./public
 
 ENV PORT=10000
 EXPOSE 10000
