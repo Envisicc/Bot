@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Bot Dashboard</title>
+    <style>
+        body { font-family: sans-serif; background: #1e1e1e; color: white; margin: 0; padding: 20px; }
+        .container { max-width: 1000px; margin: auto; }
+        .section { background: #2d2d2d; padding: 20px; border-radius: 8px; margin-bottom: 20px; }
+        input, button { padding: 10px; margin: 5px 0; border-radius: 4px; border: none; }
+        button { background: #5865F2; color: white; cursor: pointer; font-weight: bold; }
+        button:hover { background: #4752C4; }
+        #editor { width: 100%; height: 500px; border: 1px solid #444; }
+        .hidden { display: none; }
+    </style>
+    <link rel="stylesheet" data-name="vs/editor/editor.main" href="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/editor/editor.main.min.css">
+</head>
+<body>
+
+<div class="container" id="loginSection">
+    <h1>🔒 Login</h1>
+    <div class="section">
+        <input type="password" id="password" placeholder="Enter Dashboard Password">
+        <button onclick="login()">Login</button>
+    </div>
+</div>
+
+<div class="container hidden" id="dashboardSection">
+    <h1>🤖 Bot Management Dashboard</h1>
+
+    <div class="section">
+        <h2>Discord Profile</h2>
+        <input type="text" id="botName" placeholder="New Bot Name">
+        <input type="file" id="botPfp" accept="image/*">
+        <button onclick="updateProfile()">Update Profile</button>
+    </div>
+
+    <div class="section">
+        <h2>Bot Source Code (main.rs)</h2>
+        <div id="editor"></div>
+        <br>
+        <button onclick="pushToGitHub()">Commit & Push to GitHub (Triggers Render)</button>
+    </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
+<script>
+    let editor;
+    let originalCode = "";
+    let authHeader = "";
+
+    function login() {
+        const pass = document.getElementById('password').value;
+        authHeader = "Bearer " + pass;
+        document.getElementById('loginSection').classList.add('hidden');
+        document.getElementById('dashboardSection').classList.remove('hidden');
+        
+        // Initialize Monaco Editor only after login
+        require.config({ paths: { 'vs': 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' }});
+        require(['vs/editor/editor.main'], function() {
+            editor = monaco.editor.create(document.getElementById('editor'), {
+                value: "// Loading code from GitHub...\n",
+                language: 'rust',
+                theme: 'vs-dark',
+                automaticLayout: true
+            });
+            fetchCode();
+        });
+    }
+
+    async function fetchCode() {
+        const res = await fetch('/api/code', { headers: { 'Authorization': authHeader }});
+        if (!res.ok) return alert("Auth failed or GitHub error.");
+        const data = await res.json();
+        if (data.content) {
+            editor.setValue(data.content);
+            originalCode = data.content;
+        }
+    }
+
+    async function pushToGitHub() {
+        const newCode = editor.getValue();
+        if (newCode === originalCode) return alert("No changes made.");
+
+        const res = await fetch('/api/code', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': authHeader },
+            body: JSON.stringify({ code: newCode })
+        });
+        
+        if (res.ok) {
+            alert("Successfully pushed to GitHub! Render is now rebuilding.");
+            originalCode = newCode;
+        } else {
+            alert("Failed to push code.");
+        }
+    }
+
+    async function updateProfile() {
+        const name = document.getElementById('botName').value;
+        const pfpFile = document.getElementById('botPfp').files[0];
+        
+        const formData = new FormData();
+        if (name) formData.append('name', name);
+        if (pfpFile) formData.append('pfp', pfpFile);
+
+        const res = await fetch('/api/profile', {
+            method: 'POST',
+            headers: { 'Authorization': authHeader },
+            body: formData
+        });
+
+        if (res.ok) alert("Profile updated!");
+        else alert("Failed to update profile.");
+    }
+</script>
+</body>
+  </html>
