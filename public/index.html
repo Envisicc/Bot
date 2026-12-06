@@ -2,97 +2,435 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Bot Dashboard</title>
-    <style>
-        body { font-family: sans-serif; background: #1e1e1e; color: white; margin: 0; padding: 20px; }
-        .container { max-width: 1000px; margin: auto; }
-        .section { background: #2d2d2d; padding: 20px; border-radius: 8px; margin-bottom: 20px; }
-        input, button { padding: 10px; margin: 5px 0; border-radius: 4px; border: none; }
-        button { background: #5865F2; color: white; cursor: pointer; font-weight: bold; }
-        button:hover { background: #4752C4; }
-        #editor { width: 100%; height: 500px; border: 1px solid #444; }
-        .hidden { display: none; }
-    </style>
+    
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- FontAwesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- Monaco Editor CSS -->
     <link rel="stylesheet" data-name="vs/editor/editor.main" href="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/editor/editor.main.min.css">
+
+    <style>
+        :root {
+            --bg: #F2F4F7; /* Light Cool Platinum Background */
+            --surface: #FFFFFF; /* Pure White Cards */
+            --border: #D1D5DB; /* Light Metallic Border */
+            --text: #1F2937; /* Dark Gray Text */
+            --text-muted: #6B7280; /* Medium Gray */
+            --danger: #EF4444;
+            --success: #10B981;
+            --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+            --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03);
+            --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.05), 0 4px 6px -2px rgba(0, 0, 0, 0.025);
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', sans-serif; }
+
+        body {
+            background-color: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow-x: hidden;
+        }
+
+        /* --- Toast Notifications --- */
+        #toast-container {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            z-index: 9999;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .toast {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            padding: 16px 20px;
+            border-radius: 12px;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            box-shadow: var(--shadow-lg);
+            transform: translateX(120%);
+            transition: transform 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+            color: var(--text);
+            font-weight: 500;
+        }
+        .toast.show { transform: translateX(0); }
+        .toast.success i { color: var(--success); }
+        .toast.error i { color: var(--danger); }
+
+        /* --- Login Screen --- */
+        #loginSection {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            width: 100vw;
+            padding: 20px;
+        }
+        .login-card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            padding: 40px;
+            border-radius: 24px;
+            width: 100%;
+            max-width: 420px;
+            text-align: center;
+            box-shadow: var(--shadow-lg);
+        }
+        .login-card i { 
+            font-size: 40px; 
+            background: linear-gradient(135deg, #9CA3AF 0%, #D1D5DB 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 20px; 
+        }
+        .login-card h2 { margin-bottom: 10px; font-weight: 700; color: var(--text); }
+        .login-card p { color: var(--text-muted); margin-bottom: 30px; font-size: 14px; }
+
+        /* --- Inputs & Buttons --- */
+        input[type="text"], input[type="password"] {
+            width: 100%;
+            background: #F9FAFB;
+            border: 1px solid var(--border);
+            color: var(--text);
+            padding: 14px 16px;
+            border-radius: 12px;
+            font-size: 14px;
+            outline: none;
+            transition: all 0.2s;
+            margin-bottom: 15px;
+            box-shadow: inset 0 1px 2px rgba(0,0,0,0.02);
+        }
+        input:focus { 
+            border-color: #9CA3AF; 
+            background: var(--surface);
+            box-shadow: 0 0 0 3px rgba(156, 163, 175, 0.15); 
+        }
+        
+        button {
+            /* Brushed Aluminum Look */
+            background: linear-gradient(180deg, #FFFFFF 0%, #E5E7EB 100%);
+            color: #374151;
+            border: 1px solid #D1D5DB;
+            padding: 14px 24px;
+            border-radius: 12px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            gap: 8px;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.05), inset 0 1px 0 rgba(255,255,255,0.8);
+        }
+        button:hover { 
+            background: linear-gradient(180deg, #F9FAFB 0%, #D1D5DB 100%);
+            color: #111827;
+            transform: translateY(-1px); 
+            box-shadow: 0 2px 4px rgba(0,0,0,0.08), inset 0 1px 0 rgba(255,255,255,0.9);
+        }
+        button:active { 
+            transform: translateY(0); 
+            box-shadow: inset 0 2px 4px rgba(0,0,0,0.05);
+        }
+        button:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
+        .w-full { width: 100%; }
+
+        /* --- Dashboard Layout --- */
+        #dashboardSection {
+            display: none;
+            padding: 40px;
+            max-width: 1400px;
+            margin: 0 auto;
+            width: 100%;
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 30px;
+        }
+        .header h1 { font-size: 24px; font-weight: 700; display: flex; align-items: center; gap: 12px; color: var(--text); }
+        .header h1 i { 
+            background: linear-gradient(135deg, #9CA3AF 0%, #D1D5DB 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: 350px 1fr;
+            gap: 24px;
+        }
+        @media (max-width: 900px) {
+            .grid { grid-template-columns: 1fr; }
+            #dashboardSection { padding: 20px; }
+        }
+
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 20px;
+            padding: 24px;
+            box-shadow: var(--shadow-md);
+        }
+        .card h3 {
+            font-size: 15px;
+            font-weight: 600;
+            margin-bottom: 20px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            color: var(--text);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 15px;
+        }
+
+        /* --- Editor Container --- */
+        .editor-card { display: flex; flex-direction: column; height: calc(100vh - 180px); padding: 0; overflow: hidden; }
+        .editor-header { padding: 20px 24px 15px 24px; border-bottom: 1px solid var(--border); margin-bottom: 0; }
+        #editor { flex-grow: 1; width: 100%; height: 100%; min-height: 300px; }
+        
+        .editor-footer {
+            padding: 16px 24px;
+            display: flex;
+            justify-content: flex-end;
+            border-top: 1px solid var(--border);
+            background: #F9FAFB;
+        }
+        .editor-footer button { width: auto; }
+
+        /* --- Custom File Upload --- */
+        .file-upload {
+            position: relative;
+            overflow: hidden;
+            display: inline-block;
+            width: 100%;
+        }
+        .file-upload input[type="file"] {
+            font-size: 100px;
+            position: absolute;
+            left: 0;
+            top: 0;
+            opacity: 0;
+            cursor: pointer;
+        }
+        .file-upload-btn {
+            background: linear-gradient(180deg, #F9FAFB 0%, #F3F4F6 100%);
+            border: 1px dashed #9CA3AF;
+            color: var(--text-muted);
+            padding: 20px;
+            border-radius: 12px;
+            text-align: center;
+            transition: all 0.2s;
+            width: 100%;
+            cursor: pointer;
+            display: block;
+            box-shadow: inset 0 1px 2px rgba(0,0,0,0.02);
+        }
+        .file-upload-btn:hover { 
+            background: linear-gradient(180deg, #FFFFFF 0%, #E5E7EB 100%);
+            border-color: #6B7280; 
+            color: #374151; 
+        }
+        .file-upload-btn i { font-size: 24px; margin-bottom: 8px; display: block; color: #9CA3AF; }
+
+        /* Utilities */
+        .hidden { display: none !important; }
+        .btn-secondary {
+            background: transparent;
+            box-shadow: none;
+            border: 1px solid transparent;
+        }
+        .btn-secondary:hover { 
+            background: rgba(0,0,0,0.03); 
+            color: var(--text); 
+            box-shadow: none;
+            transform: none;
+        }
+    </style>
 </head>
 <body>
 
-<div class="container" id="loginSection">
-    <h1>🔒 Login</h1>
-    <div class="section">
-        <input type="password" id="password" placeholder="Enter Dashboard Password">
-        <button onclick="login()">Login</button>
+<!-- Toast Container -->
+<div id="toast-container"></div>
+
+<!-- Login Screen -->
+<div id="loginSection">
+    <div class="login-card">
+        <i class="fa-solid fa-robot"></i>
+        <h2>Dashboard Access</h2>
+        <p>Enter your secret password to manage your bot.</p>
+        <!-- CHANGED FROM type="password" to type="text" SO CLIPBOARD WORKS -->
+        <input type="text" id="password" placeholder="Password" autocomplete="off" onkeypress="if(event.key === 'Enter') login()">
+        <button onclick="login()" class="w-full">
+            <i class="fa-solid fa-arrow-right-to-bracket"></i> Unlock Dashboard
+        </button>
     </div>
 </div>
 
-<div class="container hidden" id="dashboardSection">
-    <h1>🤖 Bot Management Dashboard</h1>
-
-    <div class="section">
-        <h2>Discord Profile</h2>
-        <input type="text" id="botName" placeholder="New Bot Name">
-        <input type="file" id="botPfp" accept="image/*">
-        <button onclick="updateProfile()">Update Profile</button>
+<!-- Dashboard -->
+<div id="dashboardSection">
+    <div class="header">
+        <h1><i class="fa-solid fa-server"></i> Bot Console</h1>
+        <button onclick="location.reload()" class="btn-secondary" style="width: auto;">
+            <i class="fa-solid fa-right-from-bracket"></i> Logout
+        </button>
     </div>
 
-    <div class="section">
-        <h2>Bot Source Code (main.rs)</h2>
-        <div id="editor"></div>
-        <br>
-        <button onclick="pushToGitHub()">Commit & Push to GitHub (Triggers Render)</button>
+    <div class="grid">
+        <!-- Profile Settings -->
+        <div class="card">
+            <h3><i class="fa-solid fa-user-astronaut" style="color:#9CA3AF;"></i> Discord Profile</h3>
+            
+            <label style="font-size: 13px; color: var(--text-muted); margin-bottom: 8px; display: block; font-weight: 500;">Bot Username</label>
+            <input type="text" id="botName" placeholder="Enter new name...">
+
+            <label style="font-size: 13px; color: var(--text-muted); margin-bottom: 8px; display: block; font-weight: 500;">Profile Picture</label>
+            <div class="file-upload">
+                <button class="file-upload-btn" type="button">
+                    <i class="fa-solid fa-cloud-arrow-up"></i>
+                    <span id="fileName">Choose an image...</span>
+                </button>
+                <input type="file" id="botPfp" accept="image/*" onchange="document.getElementById('fileName').innerText = this.files[0].name">
+            </div>
+
+            <button style="margin-top: 20px; width: 100%;" id="btnUpdateProfile" onclick="updateProfile()">
+                <i class="fa-solid fa-floppy-disk"></i> Save Profile
+            </button>
+        </div>
+
+        <!-- Code Editor -->
+        <div class="card editor-card">
+            <h3 class="editor-header"><i class="fa-solid fa-code" style="color:#9CA3AF;"></i> main.rs Source Code</h3>
+            <div id="editor"></div>
+            
+            <div class="editor-footer">
+                <button id="btnPushCode" onclick="pushToGitHub()">
+                    <i class="fa-brands fa-github"></i> Push to GitHub & Deploy
+                </button>
+            </div>
+        </div>
     </div>
 </div>
 
+<!-- Monaco Editor Loader -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
 <script>
     let editor;
     let originalCode = "";
     let authHeader = "";
 
+    // --- Toast System ---
+    function showToast(message, type = "success") {
+        const container = document.getElementById('toast-container');
+        const toast = document.createElement('div');
+        toast.className = `toast ${type}`;
+        
+        const icon = type === "success" ? "fa-circle-check" : "fa-circle-exclamation";
+        
+        toast.innerHTML = `<i class="fa-solid ${icon}"></i> <span>${message}</span>`;
+        container.appendChild(toast);
+
+        setTimeout(() => toast.classList.add('show'), 10);
+
+        setTimeout(() => {
+            toast.classList.remove('show');
+            setTimeout(() => toast.remove(), 300);
+        }, 3000);
+    }
+
+    // --- Login System ---
     function login() {
         const pass = document.getElementById('password').value;
+        if (!pass) return showToast("Please enter a password", "error");
+        
         authHeader = "Bearer " + pass;
         document.getElementById('loginSection').classList.add('hidden');
-        document.getElementById('dashboardSection').classList.remove('hidden');
+        document.getElementById('dashboardSection').style.display = 'block';
         
-        // Initialize Monaco Editor only after login
+        // Initialize Monaco Editor with custom light theme
         require.config({ paths: { 'vs': 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' }});
         require(['vs/editor/editor.main'], function() {
+            
+            monaco.editor.defineTheme('brushed-metal-light', {
+                base: 'vs',
+                inherit: true,
+                rules: [],
+                colors: { 
+                    'editor.background': '#F9FAFB', 
+                    'editor.lineHighlightBackground': '#F3F4F6'
+                }
+            });
+
             editor = monaco.editor.create(document.getElementById('editor'), {
-                value: "// Loading code from GitHub...\n",
+                value: "// Authenticating and fetching code from GitHub...\n",
                 language: 'rust',
-                theme: 'vs-dark',
-                automaticLayout: true
+                theme: 'brushed-metal-light',
+                automaticLayout: true,
+                fontFamily: "'Consolas', 'Courier New', monospace",
+                fontSize: 14,
+                minimap: { enabled: false },
+                padding: { top: 15 }
             });
             fetchCode();
         });
     }
 
+    // --- API Calls ---
     async function fetchCode() {
-        const res = await fetch('/api/code', { headers: { 'Authorization': authHeader }});
-        if (!res.ok) return alert("Auth failed or GitHub error.");
-        const data = await res.json();
-        if (data.content) {
-            editor.setValue(data.content);
-            originalCode = data.content;
+        try {
+            const res = await fetch('/api/code', { headers: { 'Authorization': authHeader }});
+            if (!res.ok) throw new Error("Authentication failed");
+            
+            const data = await res.json();
+            if (data.content) {
+                editor.setValue(data.content);
+                originalCode = data.content;
+                showToast("Code loaded from GitHub");
+            }
+        } catch (err) {
+            showToast("Failed to load code. Check password.", "error");
+            editor.setValue("// Error loading code. Please refresh and try again.");
         }
     }
 
     async function pushToGitHub() {
         const newCode = editor.getValue();
-        if (newCode === originalCode) return alert("No changes made.");
+        if (newCode === originalCode) return showToast("No changes made.", "error");
 
-        const res = await fetch('/api/code', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': authHeader },
-            body: JSON.stringify({ code: newCode })
-        });
-        
-        if (res.ok) {
-            alert("Successfully pushed to GitHub! Render is now rebuilding.");
-            originalCode = newCode;
-        } else {
-            alert("Failed to push code.");
+        const btn = document.getElementById('btnPushCode');
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Pushing...`;
+        btn.disabled = true;
+
+        try {
+            const res = await fetch('/api/code', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': authHeader },
+                body: JSON.stringify({ code: newCode })
+            });
+            
+            if (res.ok) {
+                showToast("Success! Render is deploying your bot.");
+                originalCode = newCode;
+            } else {
+                throw new Error();
+            }
+        } catch (err) {
+            showToast("Failed to push code.", "error");
+        } finally {
+            btn.innerHTML = `<i class="fa-brands fa-github"></i> Push to GitHub & Deploy`;
+            btn.disabled = false;
         }
     }
 
@@ -100,19 +438,38 @@
         const name = document.getElementById('botName').value;
         const pfpFile = document.getElementById('botPfp').files[0];
         
+        if (!name && !pfpFile) return showToast("Enter a name or select an image.", "error");
+
+        const btn = document.getElementById('btnUpdateProfile');
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Saving...`;
+        btn.disabled = true;
+
         const formData = new FormData();
         if (name) formData.append('name', name);
         if (pfpFile) formData.append('pfp', pfpFile);
 
-        const res = await fetch('/api/profile', {
-            method: 'POST',
-            headers: { 'Authorization': authHeader },
-            body: formData
-        });
+        try {
+            const res = await fetch('/api/profile', {
+                method: 'POST',
+                headers: { 'Authorization': authHeader },
+                body: formData
+            });
 
-        if (res.ok) alert("Profile updated!");
-        else alert("Failed to update profile.");
+            if (res.ok) {
+                showToast("Discord profile updated successfully!");
+                document.getElementById('botName').value = "";
+                document.getElementById('botPfp').value = "";
+                document.getElementById('fileName').innerText = "Choose an image...";
+            } else {
+                throw new Error();
+            }
+        } catch (err) {
+            showToast("Failed to update profile. Check Discord token.", "error");
+        } finally {
+            btn.innerHTML = `<i class="fa-solid fa-floppy-disk"></i> Save Profile`;
+            btn.disabled = false;
+        }
     }
 </script>
 </body>
-  </html>
+</html>
