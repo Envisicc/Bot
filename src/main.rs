@@ -237,7 +237,7 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
     let mut user = query;
     let mut target_post_id: Option<String> = None;
 
-    // Universal URL parser
+    // Parse the input (URL, path, or username)
     if query.contains("coomer.st") {
         let path = query.split("coomer.st").last().unwrap_or("").trim_start_matches('/');
         let parts: Vec<&str> = path.split('/').collect();
@@ -246,7 +246,6 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
             service = parts[0];
             user = parts[2].split('?').next().unwrap_or(parts[2]);
             
-            // Check for specific post URL
             if parts.len() >= 5 && parts[3] == "post" {
                 target_post_id = Some(parts[4].split('?').next().unwrap_or(parts[4]).to_string());
             }
@@ -270,7 +269,6 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
     let mut posts_collected = 0;
 
     for _ in 0..MAX_PAGES {
-        // Stop if we have the specific post OR if we've collected enough posts
         if target_post_id.is_none() && posts_collected >= want { break; }
         if target_post_id.is_some() && !found.is_empty() { break; } 
 
@@ -295,12 +293,11 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
 
                             let post_id = post["id"].as_str().unwrap_or("0").to_string();
                             
-                            // Skip if we are looking for a specific post and it doesn't match
                             if let Some(ref target) = target_post_id {
                                 if &post_id != target { continue; }
                             }
 
-                            let mut has_media = false;
+                            let mut post_has_media = false;
 
                             if let Some(attachments) = post["attachments"].as_array() {
                                 for att in attachments {
@@ -312,13 +309,15 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                                         };
                                         
                                         found.push((full_url, post_id.clone()));
-                                        has_media = true;
+                                        post_has_media = true;
                                     }
                                 }
                             }
 
-                            // Count this post towards the limit (whether it had media or not)
-                            posts_collected += 1;
+                            // ONLY count the post if it actually had media, so we don't stop on text-only posts
+                            if post_has_media {
+                                posts_collected += 1;
+                            }
                         }
                     } else {
                         break;
@@ -720,4 +719,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-                              }
+        }
