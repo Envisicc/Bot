@@ -237,7 +237,7 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
         let parts: Vec<&str> = query.splitn(2, '/').collect();
         (parts[0], parts[1])
     } else {
-        ("of", query)
+        ("onlyfans", query)
     };
 
     let cache_key = format!("coomer:{}:{}:{}", service, user, want);
@@ -249,7 +249,8 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
     for _ in 0..MAX_PAGES {
         if found.len() >= want { break; }
         
-        let url = format!("https://coomer.st/api/v1/{}/user/{}?o={}", service, user, offset);
+        // Updated endpoint with /posts
+        let url = format!("https://coomer.st/api/v1/{}/user/{}/posts?o={}", service, user, offset);
         
         let res = HTTP.get(&url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -288,7 +289,7 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                     }
                 }
             } else if res.status() == 404 {
-                println!("[HTTP] Coomer 404: User '{}' not found on service '{}'. If they are on Fansly, try `L.coomer fansly/{}`", user, service, user);
+                println!("[HTTP] Coomer 404: User '{}' not found on service '{}'.", user, service);
                 break;
             } else {
                 println!("[HTTP] Coomer failed status: {}", res.status());
@@ -681,4 +682,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-            }
+    }
