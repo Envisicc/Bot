@@ -249,14 +249,14 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
     for _ in 0..MAX_PAGES {
         if found.len() >= want { break; }
         
-        let url = format!("https://coomer.su/api/v1/{}/user/{}?o={}", service, user, offset);
+        let url = format!("https://coomer.st/api/v1/{}/user/{}?o={}", service, user, offset);
         
         // Spoof browser headers to bypass Cloudflare's datacenter IP block
         let res = HTTP.get(&url)
             .header("Accept", "application/json, text/plain, */*")
             .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Referer", "https://coomer.su/")
-            .header("Origin", "https://coomer.su")
+            .header("Referer", "https://coomer.st/")
+            .header("Origin", "https://coomer.st")
             .send()
             .await;
             
@@ -273,7 +273,7 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                                         let full_url = if path.starts_with("http") {
                                             path.to_string()
                                         } else {
-                                            format!("https://coomer.su{}", path)
+                                            format!("https://coomer.st{}", path)
                                         };
                                         
                                         let id = post["id"].as_str().unwrap_or("0").to_string();
@@ -387,8 +387,8 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 
     let mut dl = stream::iter(posts).map(|(url, id)| async move {
         if let Some(b) = BYTE_CACHE.get(&url).await { return (Some((b, id, url)), None); }
-        // Referer spoofed for Coomer's CDN to allow hotlinking
-        let res = HTTP.get(&url).header("Referer", "https://coomer.su/").send().await;
+        // Referer spoofed for Coomer's CDN
+        let res = HTTP.get(&url).header("Referer", "https://coomer.st/").send().await;
         match res {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(b) => { let b = Bytes::from(b.to_vec()); BYTE_CACHE.put(url.clone(), b.clone()).await; (Some((b, id, url)), None) }
@@ -405,7 +405,7 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
         let ext = url.split('?').next().unwrap_or("").split('.').last().unwrap_or("png");
         let name = format!("{}_{}.{}", id, sent, ext);
         files.push(CreateAttachment::bytes(bytes, name.clone()));
-        embeds.push(CreateEmbed::new().title(format!("Post #{}", id)).url(format!("https://coomer.su/",)).image(format!("attachment://{}", name)).footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, sent + 1, total))).colour(EMBED_COLOR));
+        embeds.push(CreateEmbed::new().title(format!("Post #{}", id)).url(format!("https://coomer.st/",)).image(format!("attachment://{}", name)).footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, sent + 1, total))).colour(EMBED_COLOR));
         sent += 1;
         if files.len() >= 10 {
             let msg = CreateMessage::new().embeds(std::mem::take(&mut embeds)).files(std::mem::take(&mut files));
@@ -532,7 +532,7 @@ impl EventHandler for Handler {
             let _ = HTTP.get("https://realbooru.com/").send().await;
             let _ = HTTP.get("https://api.rule34.xxx/").send().await;
             let _ = HTTP.get("https://balbums.st/").send().await;
-            let _ = HTTP.get("https://coomer.su/").send().await;
+            let _ = HTTP.get("https://coomer.st/").send().await;
         });
         let ctx_clone = ctx.clone();
         tokio::spawn(async move { auto_daily_loop(ctx_clone).await; });
@@ -677,4 +677,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-        }
+            }
