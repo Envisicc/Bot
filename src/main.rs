@@ -233,35 +233,47 @@ async fn fetch_rule34(tag: &str, want: usize, kind: &str) -> PostList {
 async fn fetch_coomer(query: &str, want: usize) -> PostList {
     if is_blocked(query) { return vec![]; }
     
-    // Parse the input, whether it's a direct URL, a path, or just a username
     let mut service = "onlyfans";
     let mut user = query;
+    let mut target_post_id: Option<String> = None;
 
+    // Universal URL parser
     if query.contains("coomer.st") {
-        let parts: Vec<&str> = query.split('/').collect();
-        if parts.len() >= 5 && parts[3] == "user" {
-            service = parts[4];
-            user = parts[5].split('?').next().unwrap_or(parts[5]);
-        } else if parts.len() >= 4 {
-            service = parts[3];
-            user = parts[4].split('?').next().unwrap_or(parts[4]);
+        let path = query.split("coomer.st").last().unwrap_or("").trim_start_matches('/');
+        let parts: Vec<&str> = path.split('/').collect();
+        
+        if parts.len() >= 3 && parts[1] == "user" {
+            service = parts[0];
+            user = parts[2].split('?').next().unwrap_or(parts[2]);
+            
+            // Check for specific post URL
+            if parts.len() >= 5 && parts[3] == "post" {
+                target_post_id = Some(parts[4].split('?').next().unwrap_or(parts[4]).to_string());
+            }
+        } else if parts.len() >= 2 {
+            service = parts[0];
+            user = parts[1].split('?').next().unwrap_or(parts[1]);
         }
     } else if query.contains('/') {
         let parts: Vec<&str> = query.splitn(2, '/').collect();
         service = parts[0];
-        user = parts[1];
+        user = parts[1].split('?').next().unwrap_or(parts[1]);
     }
 
-    let cache_key = format!("coomer:{}:{}:{}", service, user, want);
-    if let Some(cached) = POST_CACHE.get(&cache_key) { if cached.len() >= want { return cached; } }
+    user = user.split('/').next().unwrap_or(user);
+
+    let cache_key = format!("coomer:{}:{}:{}:{:?}", service, user, want, target_post_id);
+    if let Some(cached) = POST_CACHE.get(&cache_key) { return cached; }
 
     let mut found = Vec::new();
     let mut offset = 0;
+    let mut posts_collected = 0;
 
     for _ in 0..MAX_PAGES {
-        if found.len() >= want { break; }
-        
-        // Use the standard API endpoint
+        // Stop if we have the specific post OR if we've collected enough posts
+        if target_post_id.is_none() && posts_collected >= want { break; }
+        if target_post_id.is_some() && !found.is_empty() { break; } 
+
         let url = format!("https://coomer.st/api/v1/{}/user/{}?o={}", service, user, offset);
         
         let res = HTTP.get(&url)
@@ -278,6 +290,18 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                         if posts.is_empty() { break; }
                         
                         for post in posts {
+                            if target_post_id.is_none() && posts_collected >= want { break; }
+                            if target_post_id.is_some() && !found.is_empty() { break; }
+
+                            let post_id = post["id"].as_str().unwrap_or("0").to_string();
+                            
+                            // Skip if we are looking for a specific post and it doesn't match
+                            if let Some(ref target) = target_post_id {
+                                if &post_id != target { continue; }
+                            }
+
+                            let mut has_media = false;
+
                             if let Some(attachments) = post["attachments"].as_array() {
                                 for att in attachments {
                                     if let Some(path) = att["path"].as_str() {
@@ -287,14 +311,14 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                                             format!("https://coomer.st{}", path)
                                         };
                                         
-                                        let id = post["id"].as_str().unwrap_or("0").to_string();
-                                        
-                                        found.push((full_url, id));
-                                        if found.len() >= want { break; }
+                                        found.push((full_url, post_id.clone()));
+                                        has_media = true;
                                     }
                                 }
                             }
-                            if found.len() >= want { break; }
+
+                            // Count this post towards the limit (whether it had media or not)
+                            posts_collected += 1;
                         }
                     } else {
                         break;
@@ -522,7 +546,7 @@ impl EventHandler for Handler {
             }
             "L.coomer" => {
                 let args: Vec<&str> = parts.collect();
-                if args.is_empty() { let _ = msg.reply(&ctx.http, "⚠️ Usage: `L.coomer <username> [amount]` or `L.coomer <service>/<username> [amount]`").await; return; }
+                if args.is_empty() { let _ = msg.reply(&ctx.http, "⚠️ Usage: `L.coomer <url, username, or service/username> [amount of posts]`").await; return; }
                 
                 let mut amount = 1;
                 let query = args[0];
@@ -696,4 +720,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-    }
+                              }
