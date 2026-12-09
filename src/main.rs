@@ -248,9 +248,18 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
 
     for _ in 0..MAX_PAGES {
         if found.len() >= want { break; }
-        let url = format!("https://coomer.st/api/v1/{}/user/{}?o={}", service, user, offset);
         
-        let res = HTTP.get(&url).send().await;
+        let url = format!("https://coomer.su/api/v1/{}/user/{}?o={}", service, user, offset);
+        
+        // Spoof browser headers to bypass Cloudflare's datacenter IP block
+        let res = HTTP.get(&url)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Referer", "https://coomer.su/")
+            .header("Origin", "https://coomer.su")
+            .send()
+            .await;
+            
         if let Ok(res) = res {
             if res.status().is_success() {
                 if let Ok(json) = res.json::<serde_json::Value>().await {
@@ -264,12 +273,11 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                                         let full_url = if path.starts_with("http") {
                                             path.to_string()
                                         } else {
-                                            format!("https://coomer.st{}", path)
+                                            format!("https://coomer.su{}", path)
                                         };
                                         
                                         let id = post["id"].as_str().unwrap_or("0").to_string();
                                         
-                                        // Filter out non-media if needed, but send_images handles it
                                         found.push((full_url, id));
                                         if found.len() >= want { break; }
                                     }
@@ -282,7 +290,7 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                     }
                 }
             } else {
-                println!("[HTTP] Coomer failed status: {}", res.status());
+                println!("[HTTP] Coomer failed status: {} on {}", res.status(), url);
                 break;
             }
         } else {
@@ -379,8 +387,8 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 
     let mut dl = stream::iter(posts).map(|(url, id)| async move {
         if let Some(b) = BYTE_CACHE.get(&url).await { return (Some((b, id, url)), None); }
-        // Use a generic referer to avoid hotlink protection on some sites
-        let res = HTTP.get(&url).header("Referer", "https://coomer.st/").send().await;
+        // Referer spoofed for Coomer's CDN to allow hotlinking
+        let res = HTTP.get(&url).header("Referer", "https://coomer.su/").send().await;
         match res {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(b) => { let b = Bytes::from(b.to_vec()); BYTE_CACHE.put(url.clone(), b.clone()).await; (Some((b, id, url)), None) }
@@ -397,7 +405,7 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
         let ext = url.split('?').next().unwrap_or("").split('.').last().unwrap_or("png");
         let name = format!("{}_{}.{}", id, sent, ext);
         files.push(CreateAttachment::bytes(bytes, name.clone()));
-        embeds.push(CreateEmbed::new().title(format!("Post #{}", id)).url(format!("https://coomer.st/",)).image(format!("attachment://{}", name)).footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, sent + 1, total))).colour(EMBED_COLOR));
+        embeds.push(CreateEmbed::new().title(format!("Post #{}", id)).url(format!("https://coomer.su/",)).image(format!("attachment://{}", name)).footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, sent + 1, total))).colour(EMBED_COLOR));
         sent += 1;
         if files.len() >= 10 {
             let msg = CreateMessage::new().embeds(std::mem::take(&mut embeds)).files(std::mem::take(&mut files));
@@ -495,10 +503,10 @@ impl EventHandler for Handler {
             }
             "L.coomer" => {
                 let args: Vec<&str> = parts.collect();
-                if args.is_empty() { let _ = msg.reply(&ctx.http, "⚠️ Usage: `L.coomer <service/username or username> [amount]` (e.g., `L.coomer of/username 3`)").await; return; }
+                if args.is_empty() { let _ = msg.reply(&ctx.http, "⚠️ Usage: `L.coomer <username> [amount]` or `L.coomer <service>/<username> [amount]`").await; return; }
                 
                 let mut amount = 1;
-                let mut query = args[0]; // usernames don't have spaces
+                let query = args[0];
                 
                 if args.len() > 1 {
                     if let Ok(amt) = args[1].parse::<usize>() { amount = amt; }
@@ -524,7 +532,7 @@ impl EventHandler for Handler {
             let _ = HTTP.get("https://realbooru.com/").send().await;
             let _ = HTTP.get("https://api.rule34.xxx/").send().await;
             let _ = HTTP.get("https://balbums.st/").send().await;
-            let _ = HTTP.get("https://coomer.st/").send().await;
+            let _ = HTTP.get("https://coomer.su/").send().await;
         });
         let ctx_clone = ctx.clone();
         tokio::spawn(async move { auto_daily_loop(ctx_clone).await; });
@@ -669,4 +677,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-                            }
+        }
