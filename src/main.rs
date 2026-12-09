@@ -249,7 +249,6 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
     for _ in 0..MAX_PAGES {
         if found.len() >= want { break; }
         
-        // Updated endpoint with /posts
         let url = format!("https://coomer.st/api/v1/{}/user/{}/posts?o={}", service, user, offset);
         
         let res = HTTP.get(&url)
@@ -389,9 +388,10 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 
     let mut dl = stream::iter(posts).map(|(url, id)| async move {
         if let Some(b) = BYTE_CACHE.get(&url).await { return (Some((b, id, url)), None); }
+        // FIX: Use an image Accept header instead of text/css
         let res = HTTP.get(&url)
             .header("Referer", "https://coomer.st/")
-            .header("Accept", "text/css") 
+            .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8") 
             .send()
             .await;
         match res {
@@ -682,4 +682,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-    }
+            }
