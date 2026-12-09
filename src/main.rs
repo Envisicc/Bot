@@ -251,12 +251,11 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
         
         let url = format!("https://coomer.st/api/v1/{}/user/{}?o={}", service, user, offset);
         
-        // Spoof browser headers to bypass Cloudflare's datacenter IP block
+        // THE FIX: DDoS-Guard bypass using text/css header
         let res = HTTP.get(&url)
-            .header("Accept", "application/json, text/plain, */*")
-            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+            .header("Accept", "text/css") 
             .header("Referer", "https://coomer.st/")
-            .header("Origin", "https://coomer.st")
             .send()
             .await;
             
@@ -290,7 +289,7 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
                     }
                 }
             } else {
-                println!("[HTTP] Coomer failed status: {} on {}", res.status(), url);
+                println!("[HTTP] Coomer failed status: {}", res.status());
                 break;
             }
         } else {
@@ -387,8 +386,12 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 
     let mut dl = stream::iter(posts).map(|(url, id)| async move {
         if let Some(b) = BYTE_CACHE.get(&url).await { return (Some((b, id, url)), None); }
-        // Referer spoofed for Coomer's CDN
-        let res = HTTP.get(&url).header("Referer", "https://coomer.st/").send().await;
+        // Also add the text/css bypass here in case the CDN shares DDoS-Guard
+        let res = HTTP.get(&url)
+            .header("Referer", "https://coomer.st/")
+            .header("Accept", "text/css") 
+            .send()
+            .await;
         match res {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(b) => { let b = Bytes::from(b.to_vec()); BYTE_CACHE.put(url.clone(), b.clone()).await; (Some((b, id, url)), None) }
@@ -677,4 +680,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-            }
+                         }
