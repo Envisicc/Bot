@@ -230,6 +230,71 @@ async fn fetch_rule34(tag: &str, want: usize, kind: &str) -> PostList {
     found
 }
 
+async fn fetch_coomer(query: &str, want: usize) -> PostList {
+    if is_blocked(query) { return vec![]; }
+    
+    let (service, user) = if query.contains('/') {
+        let parts: Vec<&str> = query.splitn(2, '/').collect();
+        (parts[0], parts[1])
+    } else {
+        ("of", query)
+    };
+
+    let cache_key = format!("coomer:{}:{}:{}", service, user, want);
+    if let Some(cached) = POST_CACHE.get(&cache_key) { if cached.len() >= want { return cached; } }
+
+    let mut found = Vec::new();
+    let mut offset = 0;
+
+    for _ in 0..MAX_PAGES {
+        if found.len() >= want { break; }
+        let url = format!("https://coomer.st/api/v1/{}/user/{}?o={}", service, user, offset);
+        
+        let res = HTTP.get(&url).send().await;
+        if let Ok(res) = res {
+            if res.status().is_success() {
+                if let Ok(json) = res.json::<serde_json::Value>().await {
+                    if let Some(posts) = json.as_array() {
+                        if posts.is_empty() { break; }
+                        
+                        for post in posts {
+                            if let Some(attachments) = post["attachments"].as_array() {
+                                for att in attachments {
+                                    if let Some(path) = att["path"].as_str() {
+                                        let full_url = if path.starts_with("http") {
+                                            path.to_string()
+                                        } else {
+                                            format!("https://coomer.st{}", path)
+                                        };
+                                        
+                                        let id = post["id"].as_str().unwrap_or("0").to_string();
+                                        
+                                        // Filter out non-media if needed, but send_images handles it
+                                        found.push((full_url, id));
+                                        if found.len() >= want { break; }
+                                    }
+                                }
+                            }
+                            if found.len() >= want { break; }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                println!("[HTTP] Coomer failed status: {}", res.status());
+                break;
+            }
+        } else {
+            break;
+        }
+        offset += 50;
+    }
+
+    POST_CACHE.put(cache_key, found.clone());
+    found
+}
+
 async fn fetch_balbums(query: &str, want: usize) -> (Vec<CreateEmbed>, Option<String>) {
     if is_blocked(query) { return (vec![], Some("Query blocked.".into())); }
     let inner = async {
@@ -314,7 +379,8 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 
     let mut dl = stream::iter(posts).map(|(url, id)| async move {
         if let Some(b) = BYTE_CACHE.get(&url).await { return (Some((b, id, url)), None); }
-        let res = HTTP.get(&url).header("Referer", "https://realbooru.com/").send().await;
+        // Use a generic referer to avoid hotlink protection on some sites
+        let res = HTTP.get(&url).header("Referer", "https://coomer.st/").send().await;
         match res {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(b) => { let b = Bytes::from(b.to_vec()); BYTE_CACHE.put(url.clone(), b.clone()).await; (Some((b, id, url)), None) }
@@ -331,7 +397,7 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
         let ext = url.split('?').next().unwrap_or("").split('.').last().unwrap_or("png");
         let name = format!("{}_{}.{}", id, sent, ext);
         files.push(CreateAttachment::bytes(bytes, name.clone()));
-        embeds.push(CreateEmbed::new().title(format!("Post #{}", id)).url(format!("https://realbooru.com/index.php?page=post&s=view&id={}", id)).image(format!("attachment://{}", name)).footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, sent + 1, total))).colour(EMBED_COLOR));
+        embeds.push(CreateEmbed::new().title(format!("Post #{}", id)).url(format!("https://coomer.st/",)).image(format!("attachment://{}", name)).footer(CreateEmbedFooter::new(format!("{} • {}/{}", tag, sent + 1, total))).colour(EMBED_COLOR));
         sent += 1;
         if files.len() >= 10 {
             let msg = CreateMessage::new().embeds(std::mem::take(&mut embeds)).files(std::mem::take(&mut files));
@@ -363,6 +429,7 @@ async fn run_command(http: &Http, channel_id: ChannelId, tag: &str, amount: usiz
     let posts = match source {
         "realbooru" => fetch_realbooru(tag, amount, kind).await,
         "rule34" => fetch_rule34(tag, amount, kind).await,
+        "coomer" => fetch_coomer(tag, amount).await,
         _ => vec![],
     };
     if posts.is_empty() { let _ = channel_id.say(http, "No results.").await; return; }
@@ -426,6 +493,19 @@ impl EventHandler for Handler {
                 let tag = tag_parts.join(" ");
                 run_command(&ctx.http, msg.channel_id, &tag, amount, "balbums", "image").await;
             }
+            "L.coomer" => {
+                let args: Vec<&str> = parts.collect();
+                if args.is_empty() { let _ = msg.reply(&ctx.http, "⚠️ Usage: `L.coomer <service/username or username> [amount]` (e.g., `L.coomer of/username 3`)").await; return; }
+                
+                let mut amount = 1;
+                let mut query = args[0]; // usernames don't have spaces
+                
+                if args.len() > 1 {
+                    if let Ok(amt) = args[1].parse::<usize>() { amount = amt; }
+                }
+                
+                run_command(&ctx.http, msg.channel_id, query, amount, "coomer", "image").await;
+            }
             "L.setdaily" => {
                 let read = ctx.data.read().await;
                 let dref = read.get::<ContextKey>().unwrap();
@@ -444,6 +524,7 @@ impl EventHandler for Handler {
             let _ = HTTP.get("https://realbooru.com/").send().await;
             let _ = HTTP.get("https://api.rule34.xxx/").send().await;
             let _ = HTTP.get("https://balbums.st/").send().await;
+            let _ = HTTP.get("https://coomer.st/").send().await;
         });
         let ctx_clone = ctx.clone();
         tokio::spawn(async move { auto_daily_loop(ctx_clone).await; });
@@ -588,4 +669,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-    }
+                            }
