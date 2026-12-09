@@ -233,12 +233,24 @@ async fn fetch_rule34(tag: &str, want: usize, kind: &str) -> PostList {
 async fn fetch_coomer(query: &str, want: usize) -> PostList {
     if is_blocked(query) { return vec![]; }
     
-    let (service, user) = if query.contains('/') {
+    // Parse the input, whether it's a direct URL, a path, or just a username
+    let mut service = "onlyfans";
+    let mut user = query;
+
+    if query.contains("coomer.st") {
+        let parts: Vec<&str> = query.split('/').collect();
+        if parts.len() >= 5 && parts[3] == "user" {
+            service = parts[4];
+            user = parts[5].split('?').next().unwrap_or(parts[5]);
+        } else if parts.len() >= 4 {
+            service = parts[3];
+            user = parts[4].split('?').next().unwrap_or(parts[4]);
+        }
+    } else if query.contains('/') {
         let parts: Vec<&str> = query.splitn(2, '/').collect();
-        (parts[0], parts[1])
-    } else {
-        ("onlyfans", query)
-    };
+        service = parts[0];
+        user = parts[1];
+    }
 
     let cache_key = format!("coomer:{}:{}:{}", service, user, want);
     if let Some(cached) = POST_CACHE.get(&cache_key) { if cached.len() >= want { return cached; } }
@@ -249,7 +261,8 @@ async fn fetch_coomer(query: &str, want: usize) -> PostList {
     for _ in 0..MAX_PAGES {
         if found.len() >= want { break; }
         
-        let url = format!("https://coomer.st/api/v1/{}/user/{}/posts?o={}", service, user, offset);
+        // Use the standard API endpoint
+        let url = format!("https://coomer.st/api/v1/{}/user/{}?o={}", service, user, offset);
         
         let res = HTTP.get(&url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -388,12 +401,13 @@ async fn send_images(http: &Http, channel_id: ChannelId, posts: PostList, tag: &
 
     let mut dl = stream::iter(posts).map(|(url, id)| async move {
         if let Some(b) = BYTE_CACHE.get(&url).await { return (Some((b, id, url)), None); }
-        // FIX: Use an image Accept header instead of text/css
+        
         let res = HTTP.get(&url)
             .header("Referer", "https://coomer.st/")
             .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8") 
             .send()
             .await;
+            
         match res {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(b) => { let b = Bytes::from(b.to_vec()); BYTE_CACHE.put(url.clone(), b.clone()).await; (Some((b, id, url)), None) }
@@ -682,4 +696,4 @@ async fn main() {
     }
 
     if let Err(e) = client.start().await { eprintln!("client error: {:?}", e); keep_alive_forever().await; }
-            }
+    }
